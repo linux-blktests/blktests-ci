@@ -434,6 +434,29 @@ def parse_overview(path: Path) -> tuple[list[RunnerScaleSet], str | None]:
 # Terminate / recreate
 # --------------------------------------------------------------------------- #
 
+def workload_namespaces(scale_set: RunnerScaleSet) -> list[str]:
+    """Discover only broker-owned namespaces belonging to the selected set."""
+    selector = (
+        "ci.blktests.io/managed=true,"
+        f"ci.blktests.io/source-namespace={scale_set.namespace}"
+    )
+    result = parse_json(run_capture([
+        "kubectl", "get", "namespaces", "-l", selector, "-o", "json",
+        "--request-timeout=30s",
+    ]), source="CI workload namespace discovery")
+    names = []
+    for item in (result or {}).get("items", []):
+        metadata = item["metadata"]
+        labels = metadata.get("labels", {})
+        uid = labels.get("ci.blktests.io/runner-uid", "")
+        if (re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", uid)
+                and labels.get("ci.blktests.io/managed") == "true"
+                and labels.get("ci.blktests.io/source-namespace") == scale_set.namespace
+                and metadata["name"] in (f"ci-vm-{uid}", f"ci-build-{uid}")):
+            names.append(metadata["name"])
+    return names
+
+
 def terminate(scale_set: RunnerScaleSet, *, dry_run: bool) -> None:
     """Stop new jobs and kill active runs for one scale set.
 
@@ -443,6 +466,13 @@ def terminate(scale_set: RunnerScaleSet, *, dry_run: bool) -> None:
     isolated VM namespaces.
     """
     _log(f"  -> terminating {scale_set.label} (release {scale_set.release}, ns {scale_set.namespace})")
+    present = run_capture([
+        "kubectl", "get", "namespace", scale_set.namespace,
+        "--ignore-not-found=true", "-o", "name", "--request-timeout=30s",
+    ]).strip()
+    if present:
+        run(["kubectl", "label", "namespace", scale_set.namespace,
+             "ci.blktests.io/accept-workloads=false", "--overwrite"], dry_run=dry_run)
     run(["helm", "uninstall", scale_set.release, "-n", scale_set.namespace],
         dry_run=dry_run, check=False)
     for namespace in (scale_set.namespace, f"{scale_set.namespace}-vm"):
@@ -450,6 +480,17 @@ def terminate(scale_set: RunnerScaleSet, *, dry_run: bool) -> None:
             run(["kubectl", "delete", resource, "--all", "-n", namespace,
                  "--ignore-not-found=true", "--timeout=180s"],
                 dry_run=dry_run, check=False)
+    run(["kubectl", "delete", "jobs", "--all", "-n", f"{scale_set.namespace}-build",
+         "--ignore-not-found=true", "--timeout=180s"], dry_run=dry_run, check=False)
+    for namespace in workload_namespaces(scale_set):
+        run(["kubectl", "delete", "namespace", namespace,
+             "--ignore-not-found=true", "--timeout=180s"], dry_run=dry_run)
+    if not dry_run:
+        deadline = time.monotonic() + 180
+        while workload_namespaces(scale_set):
+            if time.monotonic() >= deadline:
+                raise RedeployError("CI workload cleanup did not finish; the runner set remains paused")
+            time.sleep(2)
 
 
 def pending_teardown(scale_set: RunnerScaleSet) -> list[tuple[str, str, str]]:

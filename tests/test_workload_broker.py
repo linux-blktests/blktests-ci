@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Copyright (c) 2026 Western Digital Corporation or its affiliates.
+
+import copy
+import base64
+from datetime import datetime, timezone
+import importlib.util
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import types
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
+
+from jinja2 import Environment, StrictUndefined
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TEMPLATES = ROOT / "playbooks/roles/k8s-install-ci-workload-broker/templates"
+SOURCE = "gh-runner-test"
+FIRST = "11111111-1111-1111-1111-111111111111"
+SECOND = "22222222-2222-2222-2222-222222222222"
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "ci/workload-broker" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+server = load("server")
+client = load("client")
+
+
+def render(name, **overrides):
+    context = dict(
+        ci_vm_max_instances=1, ci_workload_max_builds=1,
+        ci_tools_namespace="ci-tools", ci_api_ips=["10.0.0.1"],
+        mitmproxy_enabled=False, kernel_build_cpu_request="4", kernel_build_cpu_limit="8",
+        kernel_build_memory_request="8Gi", kernel_build_memory_limit="16Gi",
+        kernel_build_ephemeral_storage_request="16Gi", kernel_build_ephemeral_storage_limit="48Gi",
+        ci_vm_configmaps={"resources": [{
+            "metadata": {"name": "disable-hostdev-rom"},
+            "data": {"onDefineDomain.sh": "# fixture"},
+        }]},
+    )
+    context.update(overrides)
+    template = Environment(undefined=StrictUndefined).from_string((TEMPLATES / name).read_text())
+    return [item for item in yaml.safe_load_all(template.render(**context)) if item]
+
+
+class MemoryAPI(server.Kubernetes):
+    """Kubernetes protocol fixture. TokenReview is the authentication authority."""
+
+    def __init__(self):
+        self.now = int(time.time())
+        self.objects = {}
+        self.claims = {}
+        self.calls = []
+        self.forbidden = set()
+        self.serial = 0
+        self.add({"kind": "Namespace", "metadata": {
+            "name": SOURCE, "labels": {server.ACCEPTING: "true"},
+        }})
+        settings = {
+            "identity_namespace": server.identity_namespace(SOURCE),
+            "max_session_seconds": 86400,
+            "resources": render("workloads.yaml.j2"),
+        }
+        self.add({
+            "kind": "ConfigMap",
+            "metadata": {"name": "ci-workload-settings", "namespace": SOURCE},
+            "data": {"settings.json": json.dumps(settings)},
+        })
+        for uid, name in ((FIRST, "runner-a"), (SECOND, "runner-b")):
+            self.add({
+                "kind": "Pod",
+                "metadata": {"name": name, "namespace": SOURCE, "uid": uid,
+                             "creationTimestamp": self.date(self.now)},
+                "spec": {"serviceAccountName": "kubevirt-actions-runner"},
+            })
+            self.claims[uid] = {"authenticated": True, "user": {
+                "username": f"system:serviceaccount:{SOURCE}:kubevirt-actions-runner",
+                "extra": {
+                    "authentication.kubernetes.io/pod-uid": [uid],
+                    "authentication.kubernetes.io/pod-name": [name],
+                },
+            }}
+
+    @staticmethod
+    def date(value):
+        return datetime.fromtimestamp(value, timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def add(self, value):
+        value = copy.deepcopy(value)
+        metadata = value["metadata"]
+        self.serial += 1
+        metadata.setdefault("uid", "fixture-object-" + str(self.serial))
+        path = server.resource_path(value["kind"], metadata.get("namespace", ""), metadata["name"])
+        self.objects[path] = value
+        return copy.deepcopy(value)
+
+    def request(self, method, path, data=None):
+        self.calls.append((method, path, copy.deepcopy(data)))
+        if path in self.forbidden:
+            raise server.APIError(403)
+        if path == "/apis/authentication.k8s.io/v1/tokenreviews":
+            return {"status": copy.deepcopy(self.claims.get(data["spec"]["token"], {"authenticated": False}))}
+        if method == "POST" and path.endswith("/token"):
+            namespace = path.split("/")[4]
+            binding = data["spec"]["boundObjectRef"]
+            secret = self.get("Secret", namespace, binding["name"])
+            if secret["metadata"]["uid"] != binding["uid"]:
+                raise server.APIError(403)
+            self.get("ServiceAccount", namespace, binding["name"])
+            return {"status": {
+                "token": "fixture-scoped-" + binding["name"],
+                "expirationTimestamp": self.date(self.now + data["spec"]["expirationSeconds"]),
+            }}
+        if method == "GET" and path.startswith("/api/v1/namespaces?"):
+            return {"items": copy.deepcopy([
+                obj for obj in self.objects.values()
+                if obj["kind"] == "Namespace" and obj["metadata"].get("labels", {}).get(server.MANAGED) == "true"
+            ])}
+        if method == "POST":
+            item_path = path + "/" + data["metadata"]["name"]
+            if item_path in self.objects:
+                raise server.APIError(409)
+            return self.add(data)
+        if path not in self.objects:
+            raise server.APIError(404)
+        if method == "GET":
+            return copy.deepcopy(self.objects[path])
+        if method == "DELETE":
+            expected = data.get("preconditions", {}).get("uid")
+            if expected and self.objects[path]["metadata"]["uid"] != expected:
+                raise server.APIError(409)
+            del self.objects[path]
+            return {}
+        raise AssertionError((method, path))
+
+
+class BrokerTests(unittest.TestCase):
+    def setUp(self):
+        self.api = MemoryAPI()
+        self.broker = server.Broker(self.api, lambda: self.api.now)
+
+    def provision(self, uid=FIRST):
+        return self.broker.credentials(self.broker.authenticate(uid))
+
+    def test_independent_jobs_receive_independent_bindings(self):
+        first, second = self.provision(FIRST), self.provision(SECOND)
+        self.assertNotEqual(first["vm_namespace"], second["vm_namespace"])
+        self.assertNotEqual(first["build_namespace"], second["build_namespace"])
+        for uid, result in ((FIRST, first), (SECOND, second)):
+            for key in ("vm_namespace", "build_namespace"):
+                binding = self.api.get("RoleBinding", result[key], "ci-workload")
+                self.assertEqual(binding["subjects"], [{
+                    "kind": "ServiceAccount", "name": "ci-job-" + uid,
+                    "namespace": server.identity_namespace(SOURCE),
+                }])
+                self.assertEqual(binding["metadata"]["namespace"], result[key])
+            account = self.api.get("ServiceAccount", server.identity_namespace(SOURCE), "ci-job-" + uid)
+            self.assertFalse(account["automountServiceAccountToken"])
+            self.assertEqual({owner["name"] for owner in account["metadata"]["ownerReferences"]}, {
+                result["vm_namespace"], result["build_namespace"],
+            })
+        for method, path, data in self.api.calls:
+            if path.endswith("/token"):
+                self.assertEqual(data["spec"]["expirationSeconds"], 600)
+                self.assertEqual(data["spec"]["boundObjectRef"]["kind"], "Secret")
+
+    def test_repeated_bootstrap_reuses_its_resources(self):
+        first = self.provision()
+        count = len(self.api.objects)
+        self.assertEqual(first, self.provision())
+        self.assertEqual(len(self.api.objects), count)
+
+    def test_invalid_and_unbound_credentials_do_not_provision(self):
+        count = len(self.api.objects)
+        for mutate in (
+            lambda status: status.update(authenticated=False),
+            lambda status: status["user"].pop("extra"),
+            lambda status: status["user"]["extra"].update({"authentication.kubernetes.io/pod-uid": [SECOND]}),
+            lambda status: status["user"].update(username="system:serviceaccount:kube-system:kubevirt-actions-runner"),
+            lambda status: status["user"].update(username="system:serviceaccount:" + server.identity_namespace(SOURCE) + ":ci-job-" + FIRST),
+        ):
+            with self.subTest(mutate=mutate):
+                original = copy.deepcopy(self.api.claims[FIRST])
+                mutate(self.api.claims[FIRST])
+                with self.assertRaises(server.Denied):
+                    self.provision()
+                self.api.claims[FIRST] = original
+        with self.assertRaises(server.Denied):
+            self.broker.authenticate("not-a-valid-token")
+        self.assertEqual(len(self.api.objects), count)
+
+    def test_replaced_and_terminating_source_pods_are_rejected(self):
+        path = server.resource_path("Pod", SOURCE, "runner-a")
+        self.api.objects[path]["metadata"]["uid"] = SECOND
+        with self.assertRaises(server.Denied):
+            self.provision()
+        self.api.objects[path]["metadata"]["uid"] = FIRST
+        self.api.objects[path]["metadata"]["deletionTimestamp"] = self.api.date(self.api.now)
+        with self.assertRaises(server.Denied):
+            self.provision()
+
+    def test_namespace_collision_is_not_adopted(self):
+        self.api.add({"kind": "Namespace", "metadata": {"name": "ci-vm-" + FIRST}})
+        with self.assertRaises(server.Denied):
+            self.provision()
+        self.assertFalse(any(path.endswith("/token") for _, path, _ in self.api.calls))
+
+    def test_changed_policy_is_not_silently_ignored(self):
+        self.provision()
+        path = server.resource_path("ConfigMap", SOURCE, "ci-workload-settings")
+        settings = json.loads(self.api.objects[path]["data"]["settings.json"])
+        settings["max_session_seconds"] = 7200
+        self.api.objects[path]["data"]["settings.json"] = json.dumps(settings)
+        with self.assertRaises(server.Denied):
+            self.provision()
+
+    def test_cleanup_revokes_only_the_departed_job(self):
+        self.provision(FIRST)
+        self.provision(SECOND)
+        self.api.delete("Pod", SOURCE, "runner-a")
+        self.api.calls.clear()
+        self.broker.cleanup()
+        deleted = [(path, body) for method, path, body in self.api.calls if method == "DELETE"]
+        self.assertIn("/secrets/ci-job-" + FIRST, deleted[0][0])
+        self.assertTrue(all(FIRST in path for path, _ in deleted))
+        for kind, ns, name in (
+            ("Namespace", "", "ci-vm-" + FIRST),
+            ("Namespace", "", "ci-build-" + FIRST),
+            ("Secret", server.identity_namespace(SOURCE), "ci-job-" + FIRST),
+        ):
+            with self.assertRaises(server.APIError):
+                self.api.get(kind, ns, name)
+        self.api.get("Namespace", name="ci-vm-" + SECOND)
+        for path, body in deleted:
+            if path.startswith("/api/v1/namespaces/ci-vm-") or path.startswith("/api/v1/namespaces/ci-build-"):
+                self.assertIn("uid", body["preconditions"])
+
+    def test_cleanup_survives_registration_namespace_removal(self):
+        self.provision()
+        self.api.forbidden.add(server.resource_path("Pod", SOURCE, "runner-a"))
+        self.broker.cleanup()
+        self.api.get("Namespace", name="ci-vm-" + FIRST)
+        self.api.delete("Namespace", name=SOURCE)
+        self.broker.cleanup()
+        with self.assertRaises(server.APIError):
+            self.api.get("Namespace", name="ci-vm-" + FIRST)
+
+    def test_expired_jobs_cannot_renew_and_are_collected(self):
+        self.provision()
+        self.api.now += 86401
+        with self.assertRaises(server.Denied):
+            self.provision()
+        self.broker.cleanup()
+        with self.assertRaises(server.APIError):
+            self.api.get("Namespace", name="ci-vm-" + FIRST)
+
+    def test_draining_rejects_credentials_and_collects_workloads(self):
+        identity = self.broker.authenticate(FIRST)
+        self.broker.credentials(identity)
+        self.api.objects[server.resource_path("Namespace", name=SOURCE)]["metadata"]["labels"][server.ACCEPTING] = "false"
+        with self.assertRaises(server.Denied):
+            self.broker.authenticate(FIRST)
+        with self.assertRaises(server.Denied):
+            self.broker.credentials(identity)
+        self.broker.cleanup()
+        with self.assertRaises(server.APIError):
+            self.api.get("Namespace", name="ci-vm-" + FIRST)
+
+    def test_completed_source_pod_is_collected_without_waiting_for_deletion(self):
+        self.provision()
+        self.api.objects[server.resource_path("Pod", SOURCE, "runner-a")]["status"] = {"phase": "Succeeded"}
+        with self.assertRaises(server.Denied):
+            self.broker.authenticate(FIRST)
+        self.broker.cleanup()
+        with self.assertRaises(server.APIError):
+            self.api.get("Namespace", name="ci-vm-" + FIRST)
+
+    def test_log_query_is_scoped_to_the_authenticated_namespace(self):
+        identity = self.broker.authenticate(FIRST)
+        self.api.add({
+            "kind": "Pod", "metadata": {
+                "name": "guest", "namespace": "ci-vm-" + FIRST,
+                "labels": {server.OWNER: FIRST}, "creationTimestamp": self.api.date(self.api.now),
+            },
+        })
+        response = {"status": "success", "data": {"result": [{
+            "stream": {}, "values": [[str(self.api.now * 1_000_000_000), "fixture log"]],
+        }]}}
+        with patch.object(self.broker.log_opener, "open", return_value=io.BytesIO(json.dumps(response).encode())) as opened:
+            self.assertEqual(list(self.broker.logs(identity, "guest")), ["fixture log\n"])
+            query = parse_qs(urlsplit(opened.call_args.args[0]).query)["query"][0]
+            self.assertIn('namespace="ci-vm-' + FIRST + '"', query)
+            self.assertIn('pod="guest"', query)
+        path = server.resource_path("Pod", "ci-vm-" + FIRST, "guest")
+        self.api.objects[path]["metadata"]["labels"][server.OWNER] = SECOND
+        with self.assertRaises(server.Denied):
+            list(self.broker.logs(identity, "guest"))
+
+
+class ClientAndTransportTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="ci-broker-test-")
+        self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name)
+        self.api = MemoryAPI()
+        key = self.directory / "tls.key"
+        certificate = self.directory / "tls.crt"
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            "-keyout", str(key), "-out", str(certificate),
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certificate, key)
+        self.service = server.Server(("127.0.0.1", 0), server.Broker(self.api, lambda: self.api.now), context)
+        quiet = patch.object(self.service, "handle_error")
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        thread = threading.Thread(target=self.service.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.service.server_close)
+        self.addCleanup(self.service.shutdown)
+        self.url = f"https://127.0.0.1:{self.service.server_port}"
+        self.opener = build_opener(ProxyHandler({}), HTTPSHandler(
+            context=ssl.create_default_context(cafile=str(certificate)),
+        ))
+        account = self.directory / "account"
+        account.mkdir()
+        (account / "token").write_text(FIRST)
+        (account / "ca.crt").write_text(certificate.read_text())
+        configured = patch.multiple(client, URL=self.url, CA=str(certificate), ACCOUNT=account,
+                                    DIRECTORY=self.directory / "credentials")
+        configured.start()
+        self.addCleanup(configured.stop)
+
+    def test_bootstrap_and_exec_credentials_use_scoped_token(self):
+        with patch.dict(os.environ, KUBERNETES_SERVICE_HOST="10.43.0.1"):
+            client.initialize()
+        config = json.loads((client.DIRECTORY / "config").read_text())
+        self.assertEqual(config["contexts"][0]["context"]["namespace"], "ci-build-" + FIRST)
+        token = client.session()["credential"]["status"]["token"]
+        self.assertTrue(token.startswith("fixture-scoped-"))
+        self.assertNotEqual(token, FIRST)
+        self.assertEqual((client.DIRECTORY / "session.json").stat().st_mode & 0o777, 0o600)
+        count = len(self.api.calls)
+        client.session()
+        self.assertEqual(len(self.api.calls), count)
+
+    def test_client_cannot_select_another_workload(self):
+        request = Request(
+            self.url + "/v1/credentials", json.dumps({"uid": SECOND}).encode(),
+            headers={"Authorization": "Bearer " + FIRST, "Content-Type": "application/json"},
+        )
+        before = len(self.api.objects)
+        with self.assertRaises(HTTPError) as error:
+            self.opener.open(request, timeout=3)
+        self.assertEqual(error.exception.code, 403)
+        self.assertEqual(len(self.api.objects), before)
+
+    def test_slow_tls_client_does_not_block_other_connections(self):
+        stalled = socket.create_connection(("127.0.0.1", self.service.server_port), timeout=3)
+        try:
+            with self.opener.open(self.url + "/healthz", timeout=3) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            stalled.close()
+
+    def test_readiness_checks_api_access(self):
+        with self.assertRaises(HTTPError) as error:
+            self.opener.open(self.url + "/readyz", timeout=3)
+        self.assertEqual(error.exception.code, 503)
+        self.api.add({"kind": "Namespace", "metadata": {"name": "ci-system"}})
+        with self.opener.open(self.url + "/readyz", timeout=3) as response:
+            self.assertEqual(response.status, 200)
+
+    def test_incomplete_log_stream_does_not_replace_artifact(self):
+        destination = self.directory / "dmesg.log"
+        destination.write_text("previous complete result")
+        with patch.object(client, "request", return_value=io.BytesIO(b'{"line":"partial"}\n')):
+            with self.assertRaises(ValueError):
+                client.logs("guest", destination)
+        self.assertEqual(destination.read_text(), "previous complete result")
+        with patch.object(client, "request", return_value=io.BytesIO(b'{"line":"complete\\n"}\n{"complete":true}\n')):
+            client.logs("guest", destination)
+        self.assertEqual(destination.read_text(), "complete\n")
+
+
+class DeploymentTests(unittest.TestCase):
+    def test_quoted_operator_counts_render_as_numbers(self):
+        quotas = [item for item in render("workloads.yaml.j2", ci_workload_max_builds="2", ci_vm_max_instances="2")
+                  if item["kind"] == "ResourceQuota"]
+        self.assertEqual(quotas[0]["spec"]["hard"]["count/jobs.batch"], "10")
+        self.assertEqual(quotas[1]["spec"]["hard"]["count/pods"], "8")
+
+    def rendered(self, path, proxy, **extra):
+        environment = Environment(undefined=StrictUndefined)
+        environment.filters["b64decode"] = lambda value: base64.b64decode(value).decode()
+        context = dict(
+            mitmproxy_enabled=proxy, runner_set_name="test", repo_name="test",
+            github_config_url="https://github.com/example", github_config_secret="fixture",
+            gitlab_url="https://gitlab.example.invalid",
+            ci_broker_image="registry.invalid/broker@sha256:" + "a" * 64,
+            arc_runner_image="registry.invalid/runner@sha256:" + "b" * 64,
+            kernel_builder_image="registry.invalid/builder@sha256:" + "c" * 64,
+            kubevirt_runner_job_image="registry.invalid/gitlab@sha256:" + "d" * 64,
+        )
+        context.update(extra)
+        template = environment.from_string((ROOT / path).read_text())
+        return [item for item in yaml.safe_load_all(template.render(**context)) if item]
+
+    def check_mounts(self, pod, volume_names):
+        for container in pod.get("containers", []) + pod.get("initContainers", []):
+            for mount in container.get("volumeMounts", []):
+                self.assertIn(mount["name"], volume_names)
+
+    def test_provider_values_render_with_and_without_proxy(self):
+        for proxy in (False, True):
+            with self.subTest(proxy=proxy):
+                values = self.rendered(
+                    "playbooks/roles/k8s-install-kubevirt-actions-runner-controller/templates/arc-vm-scale-set-values.yaml.j2",
+                    proxy,
+                )[0]
+                pod = values["template"]["spec"]
+                self.check_mounts(pod, {v["name"] for v in pod["volumes"]})
+                self.assertEqual(pod["initContainers"][0]["command"], ["python3", "/app/client.py", "init"])
+                self.assertEqual(pod["containers"][0]["env"][0]["value"], "/ci/credentials/config")
+                values = self.rendered(
+                    "playbooks/roles/k8s-install-gitlab-runner/templates/gitlab-runner-values.yaml.j2",
+                    proxy,
+                )[0]
+                runner = tomllib.loads(values["runners"]["config"])["runners"][0]
+                self.assertIn("KUBECONFIG=/ci/credentials/config", runner["environment"])
+                self.assertIn("FF_USE_ADVANCED_POD_SPEC_CONFIGURATION=true", runner["environment"])
+                executor = runner["kubernetes"]
+                pod = yaml.safe_load(executor["pod_spec"][0]["patch"])
+                volumes = {v["name"] for v in pod.get("volumes", [])}
+                for kind in ("empty_dir", "config_map"):
+                    volumes.update(v["name"] for v in executor["volumes"].get(kind, []))
+                self.check_mounts(pod, volumes)
+                self.assertEqual(pod["initContainers"][0]["command"], ["python3", "/app/client.py", "init"])
+                self.assertEqual(executor["service_account"], "kubevirt-actions-runner")
+                for kind in ("build", "helper", "service", "init_permissions"):
+                    security = executor[kind + "_container_security_context"]
+                    self.assertTrue(security["run_as_non_root"])
+                    self.assertEqual(security["capabilities"]["drop"], ["ALL"])
+
+    def test_registration_matches_the_broker_identity_namespace(self):
+        for source in ("gh-runner-test", "gl-runner-test"):
+            expected = server.identity_namespace(source)
+            resources = self.rendered(
+                "playbooks/roles/k8s-install-ci-workload-broker/templates/client.yaml.j2", False,
+                ci_runner_namespace=source, ci_identity_namespace=expected,
+                ci_workload_settings={"identity_namespace": expected, "resources": render("workloads.yaml.j2")},
+                ci_broker_tls={"resources": [{"data": {"tls.crt": base64.b64encode(b"fixture certificate").decode()}}]},
+            )
+            namespaces = {item["metadata"]["name"]: item for item in resources if item["kind"] == "Namespace"}
+            self.assertEqual(namespaces[source]["metadata"]["labels"][server.ACCEPTING], "true")
+            self.assertIn(expected, namespaces)
+            bindings = [item for item in resources if item["kind"] == "RoleBinding"]
+            self.assertTrue(any(item["metadata"]["namespace"] == expected for item in bindings))
+            self.assertFalse(any(item["kind"] == "ClusterRoleBinding" for item in resources))
+
+    def test_policy_tasks_resolve_the_registered_identity(self):
+        for prefix, role in (
+            ("gh", "k8s-install-kubevirt-actions-runner-controller"),
+            ("gl", "k8s-install-gitlab-runner"),
+        ):
+            tasks = yaml.safe_load((ROOT / "playbooks/roles" / role / "tasks/main.yaml").read_text())
+            task = next(item for item in tasks if any(
+                "ci-workload-policy.yaml.j2" in str(value) for value in item.get("loop", [])
+            ))
+            environment = Environment(undefined=StrictUndefined)
+            environment.filters["hash"] = lambda value, algorithm: hashlib.new(algorithm, value.encode()).hexdigest()
+            resolved = {
+                key: environment.from_string(value).render(runner_set_name="test")
+                for key, value in task["vars"].items()
+            }
+            self.assertEqual(resolved["runner_identity_namespace"], server.identity_namespace(prefix + "-runner-test"))
+
+    def test_teardown_filters_namespaces_and_pauses_before_deleting(self):
+        spec = importlib.util.spec_from_file_location("ci_redeploy_test", ROOT / "redeploy.py")
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {spec.name: module}):
+            spec.loader.exec_module(module)
+        selected = types.SimpleNamespace(namespace=SOURCE, release="fixture", label="fixture")
+        labels = {server.MANAGED: "true", server.SOURCE_NAMESPACE: SOURCE, server.OWNER: FIRST}
+        resources = [
+            {"metadata": {"name": "ci-vm-" + FIRST, "labels": labels}},
+            {"metadata": {"name": "kube-system", "labels": labels}},
+            {"metadata": {"name": "ci-build-" + SECOND, "labels": labels}},
+            {"metadata": {"name": "ci-build-" + FIRST, "labels": dict(labels, **{
+                server.SOURCE_NAMESPACE: "gh-runner-other",
+            })}},
+        ]
+        with patch.object(module, "run_capture", return_value=json.dumps({"items": resources})):
+            self.assertEqual(module.workload_namespaces(selected), ["ci-vm-" + FIRST])
+        with patch.object(module, "run_capture", return_value="namespace/" + SOURCE), \
+                patch.object(module, "workload_namespaces", side_effect=[["ci-vm-" + FIRST], []]), \
+                patch.object(module, "_log"), patch.object(module, "run") as commands:
+            module.terminate(selected, dry_run=False)
+            self.assertEqual(commands.call_args_list[0].args[0], [
+                "kubectl", "label", "namespace", SOURCE,
+                "ci.blktests.io/accept-workloads=false", "--overwrite",
+            ])
+            self.assertTrue(any(call.args[0][1:4] == ["delete", "namespace", "ci-vm-" + FIRST]
+                                for call in commands.call_args_list))
+
+
+if __name__ == "__main__":
+    unittest.main()

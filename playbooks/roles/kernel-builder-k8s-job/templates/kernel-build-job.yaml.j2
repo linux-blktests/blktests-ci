@@ -12,11 +12,15 @@ metadata:
   labels:
     app.kubernetes.io/name: {{ "kernel-build" | tojson }}
     app.kubernetes.io/part-of: {{ "blktests-ci" | tojson }}
+    ci.blktests.io/runner-uid: {{ runner_uid | tojson }}
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: {{ active_deadline_seconds }}
   ttlSecondsAfterFinished: 3600
   template:
+    metadata:
+      labels:
+        ci.blktests.io/runner-uid: {{ runner_uid | tojson }}
     spec:
       restartPolicy: {{ "Never" | tojson }}
       automountServiceAccountToken: false

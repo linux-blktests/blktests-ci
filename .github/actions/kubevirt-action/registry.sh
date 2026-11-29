@@ -374,14 +374,14 @@ _registry_fetch_manifest() {
   local url=$1 headers=$2 body=$3 token status
   token=${4:-}
   if [[ -n $token ]]; then
-    if ! status=$(curl -sS -H "Accept: ${_REGISTRY_ACCEPT}" \
+    if ! status=$(curl -sS --max-filesize 1048576 -H "Accept: ${_REGISTRY_ACCEPT}" \
       -H "Authorization: Bearer ${token}" \
       -D "$headers" -o "$body" -w '%{http_code}' "$url"); then
       _registry_error "could not fetch manifest ${url}"
       return 1
     fi
   else
-    if ! status=$(curl -sS -H "Accept: ${_REGISTRY_ACCEPT}" -D "$headers" \
+    if ! status=$(curl -sS --max-filesize 1048576 -H "Accept: ${_REGISTRY_ACCEPT}" -D "$headers" \
       -o "$body" -w '%{http_code}' "$url"); then
       _registry_error "could not fetch manifest ${url}"
       return 1
@@ -402,7 +402,8 @@ _registry_download_blob() {
   [[ -z $token ]] || auth=(-H "Authorization: Bearer ${token}")
   for attempt in 1 2 3 4 5 6; do
     rc=0
-    status=$(curl -fsSL -C - "${auth[@]}" -D "$headers" -o "$file" -w '%{http_code}' "$url") || rc=$?
+    status=$(curl -fsSL -C - --max-filesize "${REGISTRY_MAX_IMAGE_BYTES:-17179869184}" \
+      "${auth[@]}" -D "$headers" -o "$file" -w '%{http_code}' "$url") || rc=$?
     if (( rc == 22 )) && [[ $status == 416 ]]; then
       rc=0
     fi
@@ -413,11 +414,128 @@ _registry_download_blob() {
   return "$rc"
 }
 
+# Image contents are data. Publish only regular files and directories, with
+# bounded extraction and no archive-supplied permissions or link traversal.
+_registry_extract_layer() {
+  python3 - "$1" "$2" "${3:-}" "${REGISTRY_MAX_IMAGE_BYTES:-17179869184}" <<'PY'
+import gzip
+import os
+from pathlib import Path
+import resource
+import shutil
+import stat
+import sys
+import tarfile
+import tempfile
+
+
+def regular_tree(root):
+    result = {}
+    for parent, directories, files in os.walk(root, followlinks=False):
+        for name in directories + files:
+            path = Path(parent, name)
+            mode = path.lstat().st_mode
+            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                raise ValueError("output contains a non-regular entry")
+            if stat.S_ISREG(mode):
+                result[path.relative_to(root)] = path.stat().st_size
+    return result
+
+
+class BoundedReader:
+    def __init__(self, stream, limit):
+        self.stream = stream
+        self.remaining = limit
+
+    def read(self, size):
+        data = self.stream.read(min(size, self.remaining + 1))
+        self.remaining -= len(data)
+        if self.remaining < 0:
+            raise ValueError("uncompressed layer exceeds the size limit")
+        return data
+
+
+def extract(archive, destination, prefix, limit):
+    destination = Path(destination)
+    if not stat.S_ISDIR(destination.lstat().st_mode):
+        raise ValueError("output must be a real directory")
+    existing = regular_tree(destination)
+    prefix_parts = tuple(part for part in prefix.split("/") if part not in ("", "."))
+    with tempfile.TemporaryDirectory(prefix=".extract-", dir=destination) as temporary:
+        staging = Path(temporary)
+        staged = {}
+        total = 0
+        entries = 0
+        with open(archive, "rb") as raw:
+            compressed = raw.read(2) == b"\x1f\x8b"
+            raw.seek(0)
+            stream = gzip.GzipFile(fileobj=raw) if compressed else raw
+            try:
+                with tarfile.open(fileobj=BoundedReader(stream, limit), mode="r|") as image:
+                    for member in image:
+                        entries += 1
+                        if entries > 65536:
+                            raise ValueError("too many archive entries")
+                        parts = tuple(part for part in member.name.split("/") if part not in ("", "."))
+                        if member.name.startswith("/") or ".." in parts:
+                            raise ValueError("archive paths must be relative and contained")
+                        if prefix_parts and parts[:len(prefix_parts)] != prefix_parts:
+                            continue
+                        if not parts and member.isdir():
+                            continue
+                        if (not parts or any(ord(c) < 32 or ord(c) == 127 for c in member.name)
+                                or any(part.startswith(".wh.") for part in parts)):
+                            raise ValueError("unsupported archive path")
+                        if not (member.isdir() or member.isreg()) or member.sparse is not None:
+                            raise ValueError("only regular files and directories are accepted")
+                        target = staging.joinpath(*parts)
+                        if member.isdir():
+                            target.mkdir(parents=True, exist_ok=True)
+                            continue
+                        total += member.size
+                        if member.size < 0 or total > limit:
+                            raise ValueError("extracted data exceeds the size limit")
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with image.extractfile(member) as source, open(target, "wb") as output:
+                            shutil.copyfileobj(source, output, length=1024 * 1024)
+                        target.chmod(0o644)
+                        staged[Path(*parts)] = member.size
+            finally:
+                if compressed:
+                    stream.close()
+        if sum(existing.values()) + sum(size - existing.get(path, 0) for path, size in staged.items()) > limit:
+            raise ValueError("output exceeds the size limit")
+        # All members have been checked before publishing this layer.
+        for parent, directories, files in os.walk(staging):
+            relative = Path(parent).relative_to(staging)
+            target = destination / relative
+            target.mkdir(parents=True, exist_ok=True)
+            for name in files:
+                os.replace(Path(parent, name), target / name)
+
+
+try:
+    # Bound metadata allocation too, including extended headers parsed by tarfile.
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    ceiling = 512 * 1024 * 1024
+    if soft != resource.RLIM_INFINITY:
+        ceiling = min(ceiling, soft)
+    resource.setrlimit(resource.RLIMIT_AS, (ceiling, hard))
+    maximum = int(sys.argv[4])
+    if maximum <= 0:
+        raise ValueError("image size limit must be positive")
+    extract(sys.argv[1], sys.argv[2], sys.argv[3], maximum)
+except (OSError, ValueError, tarfile.TarError, MemoryError, EOFError) as error:
+    print(f"registry: image extraction failed: {error}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
 _registry_extract_impl() (
   local registry_url=${1%/} repository=$2 reference=$3 dest_dir=$4 member_prefix=${5:-}
   local work token status challenge actual_digest index_digest architecture manifest_kind
   token=''
-  local layers layer_type layer_digest layer_file layer_url rc
+  local layers layer_type layer_digest layer_file layer_url rc total_bytes=0 layer_count=0 layer_size
 
   [[ -n $registry_url && -n $repository && -n $reference && -n $dest_dir ]] || {
     _registry_error "registry URL, repository, reference, and destination are required"
@@ -428,6 +546,14 @@ _registry_extract_impl() (
     _registry_error "invalid member prefix: ${member_prefix}"
     exit 1
   fi
+  [[ ${REGISTRY_MAX_IMAGE_BYTES:-17179869184} =~ ^[1-9][0-9]{0,11}$ ]] || {
+    _registry_error "REGISTRY_MAX_IMAGE_BYTES must be a positive byte count"
+    exit 1
+  }
+  command -v python3 >/dev/null 2>&1 || {
+    _registry_error "python3 is required for image extraction"
+    exit 1
+  }
   work=$(mktemp -d) || {
     _registry_error "could not create a temporary directory"
     exit 1
@@ -531,6 +657,11 @@ _registry_extract_impl() (
   }
   # This extractor targets single-layer images and does not process whiteouts.
   while IFS=$'\t' read -r layer_type layer_digest; do
+    layer_count=$((layer_count + 1))
+    (( layer_count <= 128 )) || {
+      _registry_error "image has too many layers"
+      exit 1
+    }
     [[ $layer_digest =~ ^sha256:[0-9a-f]{64}$ ]] || {
       _registry_error "invalid layer digest: ${layer_digest}"
       exit 1
@@ -560,38 +691,22 @@ _registry_extract_impl() (
       _registry_error "layer digest mismatch: expected ${layer_digest}, got ${actual_digest}"
       exit 1
     }
+    layer_size=$(stat -c '%s' "$layer_file") || exit 1
+    total_bytes=$((total_bytes + layer_size))
+    (( total_bytes <= ${REGISTRY_MAX_IMAGE_BYTES:-17179869184} )) || {
+      _registry_error "image exceeds the download size limit"
+      exit 1
+    }
     case "$layer_type" in
-      application/vnd.docker.image.rootfs.diff.tar.gzip|application/vnd.oci.image.layer.v1.tar+gzip)
-        if [[ -n $member_prefix ]]; then
-          tar -xzf "$layer_file" -C "$dest_dir" -- "$member_prefix" || {
-            _registry_error "extracting layer member ${member_prefix} failed"
-            exit 1
-          }
-        else
-          tar -xzf "$layer_file" -C "$dest_dir" || {
-            _registry_error "extracting image layer failed"
-            exit 1
-          }
-        fi
-        ;;
-      application/vnd.docker.image.rootfs.diff.tar|application/vnd.oci.image.layer.v1.tar)
-        if [[ -n $member_prefix ]]; then
-          tar -xf "$layer_file" -C "$dest_dir" -- "$member_prefix" || {
-            _registry_error "extracting layer member ${member_prefix} failed"
-            exit 1
-          }
-        else
-          tar -xf "$layer_file" -C "$dest_dir" || {
-            _registry_error "extracting image layer failed"
-            exit 1
-          }
-        fi
+      application/vnd.docker.image.rootfs.diff.tar.gzip|application/vnd.oci.image.layer.v1.tar+gzip|application/vnd.docker.image.rootfs.diff.tar|application/vnd.oci.image.layer.v1.tar)
+        _registry_extract_layer "$layer_file" "$dest_dir" "$member_prefix" || exit 1
         ;;
       *)
         _registry_error "unsupported image layer media type: ${layer_type}"
         exit 1
         ;;
     esac
+    rm -f -- "$layer_file" || exit 1
   done <<< "$layers"
 )
 

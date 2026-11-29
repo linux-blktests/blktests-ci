@@ -389,7 +389,7 @@ function extract_test_artifacts_for_upload() {
   vm_artifact_upload_dir="$1"
   rm -rf artifacts
   mkdir artifacts
-  virtctl scp -n "$vm_namespace" "${ssh_options[@]}" -r ${vm_user}@vmi/${vm_name}:/home/${vm_user}/${vm_artifact_upload_dir} artifacts
+  virtctl scp -n "$vm_namespace" "${ssh_options[@]}" -r "${vm_user}@vmi/${vm_name}:/home/${vm_user}/${vm_artifact_upload_dir}" artifacts
 }
 
 function extract_kernel_artifacts() {
@@ -406,12 +406,12 @@ function extract_kernel_artifacts() {
   resolve_kernel_image_digest
   dir="${KERNEL_ARTIFACTS_DIR:-${HOME}/kernel-artifacts}"
   if [[ -d "$dir" ]]; then
-    if ls ${dir}/boot | grep ${kernel_version}; then
+    if [[ -f "$dir/boot/vmlinux-${kernel_version}" ]]; then
       echo "Kernel artifacts already extracted. Skipping..."
       exit 1
     fi
   else
-    mkdir $dir
+    mkdir -p -- "$dir"
   fi
 
   registry_extract \

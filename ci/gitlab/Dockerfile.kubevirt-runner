@@ -22,7 +22,7 @@ RUN apt-get update && \
     git \
     j2cli \
     jq \
-    sudo \
+    openssh-client \
     unzip && \
     rm -rf /var/lib/apt/lists/*
 
@@ -30,11 +30,19 @@ RUN apt-get update && \
 COPY .github/actions/kubevirt-action/entrypoint.sh /opt/kubevirt-runner/entrypoint.sh
 COPY .github/actions/kubevirt-action/vars.sh /opt/kubevirt-runner/vars.sh
 COPY .github/actions/kubevirt-action/registry.sh /opt/kubevirt-runner/registry.sh
+COPY .github/actions/kubevirt-action/runner-identity.sh /opt/kubevirt-runner/runner-identity.sh
 COPY playbooks/roles/k8s-install-kubevirt-actions-runner-controller/templates/vm-init.sh.j2 /opt/kubevirt-runner/templates/vm-init.sh.j2
 COPY playbooks/roles/k8s-install-kubevirt-actions-runner-controller/templates/vm-init-freebsd.sh.j2 /opt/kubevirt-runner/templates/vm-init-freebsd.sh.j2
 COPY playbooks/roles/k8s-install-kubevirt-actions-runner-controller/templates/vm.yaml.j2 /opt/kubevirt-runner/templates/vm.yaml.j2
 
-RUN chmod +x /opt/kubevirt-runner/entrypoint.sh /opt/kubevirt-runner/vars.sh
+RUN chmod 0755 /opt/kubevirt-runner/entrypoint.sh /opt/kubevirt-runner/vars.sh && \
+    chmod 0644 /opt/kubevirt-runner/registry.sh /opt/kubevirt-runner/runner-identity.sh
 
 # The entrypoint resolves the VM templates from here when not running in-repo.
 ENV TEMPLATES_DIR=/opt/kubevirt-runner/templates
+
+RUN groupadd --gid 1001 runner && \
+    useradd --uid 1001 --gid 1001 --create-home --shell /bin/bash runner
+ENV HOME=/home/runner
+WORKDIR /home/runner
+USER 1001:1001

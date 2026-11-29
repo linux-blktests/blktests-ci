@@ -21,6 +21,18 @@ rbac:
   create: true
 serviceAccount:
   create: true
+securityContext:
+  allowPrivilegeEscalation: false
+  runAsNonRoot: true
+  capabilities:
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault
+podSecurityContext:
+  runAsUser: 100
+  fsGroup: 65533
+  seccompProfile:
+    type: RuntimeDefault
 
 {% if mitmproxy_enabled %}
 # Trust the mitmproxy CA on the runner manager so it can reach the GitLab API
@@ -54,12 +66,11 @@ runners:
       name = "kubevirt-{{ runner_set_name }}"
       url = "{{ gitlab_url }}"
       executor = "kubernetes"
-{% if mitmproxy_enabled %}
-      # Job pod (build container) environment: route egress through mitmproxy
-      # and trust its CA. The CA bundle is mounted at /etc/mitmproxy via the
-      # config_map volume below. MITMPROXY_CA_CERT_PATH is consumed by the
-      # kubevirt entrypoint to inject the CA into the spawned VM.
       environment = [
+        "KUBECONFIG=/ci/credentials/config",
+        "HOME=/home/runner",
+        "FF_USE_ADVANCED_POD_SPEC_CONFIGURATION=true",
+{% if mitmproxy_enabled %}
         "HTTP_PROXY=http://mitmproxy.mitmproxy.svc.cluster.local:8080",
         "HTTPS_PROXY=http://mitmproxy.mitmproxy.svc.cluster.local:8080",
         "NO_PROXY=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.svc.cluster.local,container-registry.local",
@@ -72,14 +83,18 @@ runners:
         "GIT_SSL_CAINFO=/etc/mitmproxy/ca-certificates.crt",
         "NODE_EXTRA_CA_CERTS=/etc/mitmproxy/mitmproxy-ca-cert.pem",
         "MITMPROXY_CA_CERT_PATH=/etc/mitmproxy/mitmproxy-ca-cert.pem",
-      ]
 {% endif %}
+      ]
       [runners.kubernetes]
         namespace = "gl-runner-{{ runner_set_name }}"
         # Job pods do not run a container daemon or build kernel images.
         privileged = false
         # Job pods run as the KubeVirt-capable service account.
         service_account = "kubevirt-actions-runner"
+        namespace_overwrite_allowed = ""
+        service_account_overwrite_allowed = ""
+        pod_annotations_overwrite_allowed = ""
+        pod_labels_overwrite_allowed = ""
         # Default job image (our kubevirt runner image). Consumers may override
         # it with `image:` in their .gitlab-ci.yml.
         image = "{{ kubevirt_runner_job_image }}"
@@ -91,14 +106,70 @@ runners:
         cpu_limit = "4"
         memory_request = "8Gi"
         memory_limit = "8Gi"
+        ephemeral_storage_request = "8Gi"
+        ephemeral_storage_limit = "48Gi"
         service_cpu_request = "1"
         service_cpu_limit = "2"
         service_memory_request = "1Gi"
         service_memory_limit = "4Gi"
+        service_ephemeral_storage_limit = "4Gi"
         helper_cpu_request = "250m"
+        helper_cpu_limit = "1"
         helper_memory_request = "256Mi"
+        helper_memory_limit = "512Mi"
+        helper_ephemeral_storage_limit = "16Gi"
         # KubeVirt VMs can take a while to come up; allow a generous poll window.
         poll_timeout = 600
+        [runners.kubernetes.pod_security_context]
+          run_as_non_root = true
+          run_as_user = 1001
+          run_as_group = 1001
+          fs_group = 1001
+          [runners.kubernetes.pod_security_context.seccomp_profile]
+            type = "RuntimeDefault"
+{% for container in ['build', 'helper', 'service', 'init_permissions'] %}
+        [runners.kubernetes.{{ container }}_container_security_context]
+          run_as_non_root = true
+          run_as_user = 1001
+          run_as_group = 1001
+          allow_privilege_escalation = false
+          [runners.kubernetes.{{ container }}_container_security_context.capabilities]
+            drop = ["ALL"]
+{% endfor %}
+        [[runners.kubernetes.volumes.empty_dir]]
+          name = "ci-credentials"
+          mount_path = "/ci/credentials"
+          medium = "Memory"
+          size_limit = "8Mi"
+        [[runners.kubernetes.volumes.empty_dir]]
+          name = "ci-home"
+          mount_path = "/home/runner"
+          size_limit = "1Gi"
+        [[runners.kubernetes.volumes.config_map]]
+          name = "ci-workload-broker-ca"
+          mount_path = "/etc/ci-broker"
+          [runners.kubernetes.volumes.config_map.items]
+            "ca.crt" = "ca.crt"
+        [[runners.kubernetes.pod_spec]]
+          name = "workload-credentials"
+          patch_type = "strategic"
+          patch = '''
+            initContainers:
+            - name: workload-credentials
+              image: {{ ci_broker_image | tojson }}
+              command: ["python3", "/app/client.py", "init"]
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests: {cpu: "100m", memory: "64Mi"}
+                limits: {cpu: "1", memory: "128Mi"}
+              volumeMounts:
+                - {name: ci-credentials, mountPath: /ci/credentials}
+                - {name: ci-workload-broker-ca, mountPath: /etc/ci-broker, readOnly: true}
+          '''
 {% if mitmproxy_enabled %}
         [[runners.kubernetes.volumes.config_map]]
           name = "mitmproxy-ca-cert"

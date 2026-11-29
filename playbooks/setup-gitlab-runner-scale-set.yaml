@@ -21,7 +21,7 @@
     - name: gitlab_runner_token
       prompt: "GitLab runner authentication token (glrt-...) created in the GitLab UI (or leave empty to reuse the existing secret)"
       default: ""
-      private: false
+      private: true
   tasks:
     - include_vars: ../variables.yaml
 

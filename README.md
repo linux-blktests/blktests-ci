@@ -290,23 +290,19 @@ Among other components, this deploys the in-cluster CI binary cache (see
 
 ### Allow the workstation to use the private registry
 
-This project self-hosts a container registry on the cluster for kernel builds and
-other artifacts. The cluster was already configured to accept it by the previous
-step; now configure the workstation to push and pull from it. Edit
-`/etc/docker/daemon.json` on the workstation:
+The installation configures the nodes' k3s registry mirror. Operator image
+publishing uses `ci/publish-image.py` with an explicitly selected kubeconfig,
+cluster administration access and a local Linux Docker daemon with Buildx.
+For example, build and publish the workload service from its source directory:
 
-```
-{
-  "insecure-registries": ["<k8s-node-ip>:32000"]
-}
+```sh
+KUBECONFIG=/path/to/deployment.kubeconfig \
+  python3 ci/publish-image.py ci-workload-broker -- ci/workload-broker
 ```
 
-Test the connection:
-```
-docker pull nginx:latest
-docker tag nginx:latest <k8s-node-ip>:32000/nginx:latest
-docker push <k8s-node-ip>:32000/nginx:latest
-```
+The helper prints the published manifest digest on stdout. Build progress goes
+to stderr. The Ansible image tasks use this helper and deploy the returned
+digest. CI Jobs publish kernel artifacts through the registry service.
 
 See [Use the private container registry](#use-the-private-container-registry) for
 how to reference these images from Kubernetes workloads and CI Jobs.
@@ -596,8 +592,8 @@ starts, and GitHub shows the runner scale set as offline.
 When running the playbook you are prompted for the App ID, Installation ID and
 the path to the `.pem` private key file.
 
-Runner jobs create VMs in `gh-runner-<set>-vm`, a namespace without Secrets, so
-a job cannot mount the runner set's App key into a VM.
+Runner App credentials stay in the runner-set namespace. Each job's VMs use
+its assigned `ci-vm-<runner-pod-uid>` namespace.
 
 ### Runner group for organization runner sets
 
@@ -617,8 +613,9 @@ scale set (Repo -> Settings -> Actions -> General):
 - Optionally restrict who may run Actions, under Actions permissions.
 - Prevent PRs from running code on the self-hosted runner before approval: enable
   "Require approval for all outside collaborators".
-- Restrict write access for the `GITHUB_TOKEN`: set "Read repository content and
-  packages permissions".
+- Set the default `GITHUB_TOKEN` permissions to "Read repository content and
+  packages permissions". Review permissions explicitly requested by workflows
+  separately.
 - Prevent Actions from creating or approving pull requests: disable "Allow GitHub
   Actions to create and approve pull requests".
 - In reviews, watch for code injection and secret leaks in workflows (see
@@ -645,7 +642,9 @@ select it with `runs-on: arc-vm-<runner-set-name>`.
 - ARC listeners: `kubectl get pods -n arc-systems`
 - ARC pods of a runner set: `kubectl get pods -n gh-runner-<runner-set-name>`
 - VMs: `kubectl get vmi --all-namespaces`
-- VMs of a runner set: `kubectl get vm,vmi -n gh-runner-<runner-set-name>-vm`
+- Workload namespaces of a runner set:
+  `kubectl get ns -l ci.blktests.io/source-namespace=gh-runner-<runner-set-name>`
+- VMs of one job: `kubectl get vm,vmi -n ci-vm-<runner-pod-uid>`
 
 ### Deleting a runner scale set
 
@@ -665,9 +664,8 @@ As an alternative to the GitHub ARC path above, the same on-demand KubeVirt
 architecture can be driven from a (self-managed) GitLab instance. This is
 implemented in parallel and does not affect the GitHub path: instead of the
 Actions Runner Controller, it deploys the official GitLab Runner with the
-Kubernetes executor, which provisions one ephemeral job pod per CI/CD job. Each
-job pod runs as the same `kubevirt-actions-runner` service account and can
-therefore spawn KubeVirt VMs.
+Kubernetes executor, which provisions one ephemeral job pod per CI/CD job.
+The workload service assigns each job its own VM and build namespaces.
 
 The relevant variables live under the `#gitlab-runner` section of
 `variables.yaml` (chart version, concurrency and the runner image name).
@@ -692,8 +690,8 @@ the runner is created, not in the deployment (see the
 
 ### Repository configuration
 
-As with the GitHub path, harden the project so untrusted contributors cannot run
-code on the self-hosted runner before review:
+The runners support untrusted workflow steps. Select the projects allowed to
+use the runner and configure repository permissions separately:
 
 - Settings -> CI/CD -> Runners: only expose this runner to the intended
   project(s).
@@ -934,7 +932,7 @@ Query logs through the Explore view with the Loki data source, or in Drilldown.
 
 GitHub runner pods do not run a local container daemon. The
 `kernel-build-action` creates an unprivileged Kubernetes Job in
-`gh-runner-<set>-build`, a namespace enforced with Pod Security `restricted`.
+`ci-build-<runner-pod-uid>`, a namespace enforced with Pod Security `restricted`.
 Its CPU and memory defaults, pod limit and ephemeral-storage request/limit are
 configured by the `kernel_build_*` variables in `variables.yaml`. The current
 ephemeral-storage request is 40Gi, rounded up from a local non-root build of
@@ -970,18 +968,9 @@ change it. `kernel_tag_overwrite` cannot be `linus-master`.
     run_cmds: ./contrib/run_ci https://github.com/linux-blktests/blktests-ci-conditions/raw/main
 ```
 
-To migrate a deployment that still builds kernels with DinD, drain CI first
-(all scale sets at `maxRunners: 0`), then:
-
-1. Merge `blktests-ci`.
-2. Merge the six `blktests-kpd-ci` branches.
-3. Cancel runs still queued from before the switch.
-4. Redeploy the kernel builder and every scale set. This restores `maxRunners`
-   and re-enables CI.
-
-If CI cannot be drained, first deploy a revision that adds the build namespace
-and builder image while DinD is still present. Then switch the workflows, and
-finally deploy the DinD removal.
+Workflow checkouts and runner deployments must use matching revisions of
+`blktests-ci`. See the upgrade procedure below before switching an existing
+deployment.
 
 ### Hardened ARC runner pods
 
@@ -998,43 +987,96 @@ each fork. `arc_runner_image` may pin a `:<runner-version>` tag instead of
 `:latest`. On each repository, run the workflow on `main` and make its package
 public before redeploying runner sets with the default image.
 
+### Workload namespaces
+
+GitHub and GitLab job pods obtain credentials from
+`ci-workload-broker.ci-system.svc.cluster.local`. Their init container writes
+`/ci/credentials/config` and the kubectl credential helper. Workflow steps use
+that kubeconfig. The actions resolve their namespaces from the same session.
+
+Each runner pod has a separate workload identity and two namespaces:
+
+```text
+Runner pod
+  |
+  +-- ci-build-<pod-uid>   Kernel build Jobs and their configuration
+  |
+  +-- ci-vm-<pod-uid>      KubeVirt VMs, configuration and VM logs
+```
+
+Credentials refresh every ten minutes while the source pod is active.
+The service collects namespaces after the source pod finishes or is removed,
+when its runner set is paused, or when the configured session lifetime ends.
+Collection runs every 30 seconds. The default lifetime is 24 hours, configurable
+through `ci_workload_max_session_seconds` up to 48 hours.
+
+By default, each job may run one build and two VMs, for example a target and a
+host for blktests. Each VM's allowance is eight virtual CPUs and 16Gi of guest
+memory. The supplied VM template uses four CPUs and 8Gi with explicit limits.
+KubeVirt adds its own memory overhead. Change
+`ci_workload_max_builds`, `ci_vm_max_instances`, `ci_vm_cpu_max` and
+`ci_vm_memory_max` to adjust the envelope. Build deadlines default to three hours.
+GitLab job pods support at most four regular containers, including the build
+container and helper. Job containers run as uid/gid 1001.
+
 ### Network isolation and shared ConfigMaps
 
-The GitHub runner, VM, build and `gh-runner-kernel-builder` namespaces deny
-ingress and egress by default. Egress allows DNS and the public internet, with
-private, link-local, loopback and carrier-grade NAT ranges excluded. Additional
-egress is allowed as follows:
+Runner and workload namespaces use network policies. They allow DNS and public
+IPv4 destinations, with private, loopback, link-local, reserved and cluster-node
+addresses excluded. Runner pods also reach the Kubernetes API, workload service,
+registry and CI binary cache. Build pods reach the registry. VM pods reach the
+binary cache and accept connections from KubeVirt. When enabled, the proxy is
+available on TCP 8080. VM console log collection uses the workload service.
 
-- `gh-runner-<set>`: Kubernetes API on TCP 6443, registry on TCP 5000, CI binary
-  cache on TCP 80, and Loki on TCP 3100.
-- `gh-runner-<set>-vm`: no additional egress.
-- `gh-runner-<set>-build`: registry on TCP 5000.
-- `gh-runner-kernel-builder`: Kubernetes API on TCP 6443 and registry on TCP
-  5000.
+For a private GitLab server, configure its destination CIDR and TCP ports in
+`ci_runner_private_egress`. If traffic goes through mitmproxy, configure the
+corresponding entries in `mitmproxy_private_egress` as well. For example:
 
-When mitmproxy is enabled, all four namespaces also allow egress to it on TCP
-8080. VM pods accept ingress only from the `kubevirt` namespace. GitLab runner
-namespaces are not covered yet because their jobs need a GitLab server address
-on the LAN.
+```yaml
+ci_runner_private_egress:
+  - cidr: "192.0.2.10/32"  # Replace with the server's actual address.
+    ports: [443]
+```
 
-A ValidatingAdmissionPolicy prevents `kubevirt-actions-runner` service accounts
-from creating, changing or deleting the shared `disable-hostdev-rom`,
-`prepare-nvme-devices` and `kernel-image-digests` ConfigMaps.
+Each VM namespace receives the shared VM configuration. Admission policies
+preserve it and validate workload ownership and resource settings.
+
+### Upgrade an existing deployment
+
+Use the selected cluster's deployment checkout and kubeconfig.
+`redeploy.py --dry-run --kubeconfig /path/to/deployment.kubeconfig` shows the
+normal upgrade plan. The full redeploy pauses runner sets, terminates their
+workloads, updates infrastructure and restores the sets. Its infrastructure
+playbook also configures and restarts cluster nodes.
+
+For an infrastructure update without node configuration:
+
+1. Pause all affected runner sets and stop their active jobs.
+2. Run `playbooks/update-ci-isolation.yaml` with the selected inventory and an
+   explicit `-e kubeconfig=/path/to/deployment.kubeconfig`.
+3. Redeploy the kernel builder and every GitHub and GitLab runner set using the
+   updated setup playbooks. Their existing authentication Secrets can be reused.
+4. Update consuming workflow checkouts to the same revision. Start a fresh trial
+   job and verify kernel build, VM startup, artifacts, logs and cleanup before
+   restoring normal CI traffic.
+
+The standalone infrastructure playbook requires the existing k3s registry mirror.
+Runner setup requires a ready workload service. The old shared `-vm` and `-build`
+namespaces remain as configuration and migration resources. Active workloads use
+the namespaces assigned to their job.
 
 ### Use the private container registry
 
-After configuring the workstation (see
-[Allow the workstation to use the private registry](#allow-the-workstation-to-use-the-private-registry)),
-reference images in Kubernetes deployments through the k3s registry mirror:
-`container-registry.local:5000/nginx:latest`.
+Reference images in Kubernetes deployments through the k3s registry mirror,
+using the digest returned by the publisher:
+`container-registry.local:5000/<repository>@sha256:<digest>`.
 
 Kernel build Jobs push manifests to the in-cluster registry service at
 `http://registry-service.docker-registry.svc.cluster.local`. Kubelet and
 KubeVirt pull the resulting image through the k3s mirror shown above.
-The registry has no authentication, so Ansible deploys the kernel builder, kpd
-and GitLab runner images by the digest of its own push.
-Replacing a tag in the registry therefore does not change what those workloads
-run.
+Kernel images are shared CI artifacts. The service permits kernel publication,
+while infrastructure images use the operator publishing helper. Ansible deploys
+the kernel builder, workload service, kpd and GitLab runner images by digest.
 
 ### The test VM container disk
 

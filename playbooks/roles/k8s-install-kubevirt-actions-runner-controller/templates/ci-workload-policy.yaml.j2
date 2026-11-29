@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Copyright (c) 2026 Western Digital Corporation or its affiliates.
+
+{% set hook = '[{"args": ["--version", "v1alpha2"], "configMap": {"name": "disable-hostdev-rom", "key": "onDefineDomain.sh", "hookPath": "/usr/bin/onDefineDomain"}}]' %}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ci-workloads-{{ runner_namespace }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["configmaps"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["jobs"]
+      - apiGroups: ["kubevirt.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["virtualmachines", "virtualmachineinstances"]
+  matchConditions:
+    - name: runner
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:{{ runner_namespace }}:kubevirt-actions-runner' ||
+        request.userInfo.username.startsWith('system:serviceaccount:{{ runner_identity_namespace }}:ci-job-')
+    - name: workload-namespace
+      expression: >-
+        request.namespace in ['{{ runner_namespace }}-vm', '{{ runner_namespace }}-build'] ||
+        request.namespace.startsWith('ci-vm-') || request.namespace.startsWith('ci-build-')
+  variables:
+    - name: target
+      expression: "request.operation == 'DELETE' ? dyn(oldObject) : dyn(object)"
+    - name: owner
+      expression: >-
+        has(variables.target.metadata.labels) &&
+        'ci.blktests.io/runner-uid' in variables.target.metadata.labels
+        ? variables.target.metadata.labels['ci.blktests.io/runner-uid'] : ''
+    - name: isVM
+      expression: "variables.target.kind in ['VirtualMachine', 'VirtualMachineInstance']"
+    - name: vm
+      expression: >-
+        variables.isVM ? (variables.target.kind == 'VirtualMachine'
+        ? variables.target.spec.template.spec : variables.target.spec) : {}
+    - name: vmMetadata
+      expression: >-
+        variables.target.kind == 'VirtualMachine'
+        ? variables.target.spec.template.metadata : variables.target.metadata
+  validations:
+    - expression: >-
+        variables.owner.matches('^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') &&
+        ((request.userInfo.username == 'system:serviceaccount:{{ runner_identity_namespace }}:ci-job-' + variables.owner &&
+        request.namespace in ['ci-vm-' + variables.owner, 'ci-build-' + variables.owner]) ||
+        (request.userInfo.username == 'system:serviceaccount:{{ runner_namespace }}:kubevirt-actions-runner' &&
+        'authentication.kubernetes.io/pod-uid' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/pod-uid'] == [variables.owner]))
+      message: "CI objects must belong to the requesting runner pod."
+    - expression: >-
+        oldObject == null ||
+        (has(oldObject.metadata.labels) &&
+        'ci.blktests.io/runner-uid' in oldObject.metadata.labels &&
+        oldObject.metadata.labels['ci.blktests.io/runner-uid'] == variables.owner)
+      message: "CI object ownership cannot be changed."
+    - expression: >-
+        !(variables.target.kind in ['Job', 'VirtualMachine']) ||
+        (has(variables.target.spec.template.metadata.labels) &&
+        'ci.blktests.io/runner-uid' in variables.target.spec.template.metadata.labels &&
+        variables.target.spec.template.metadata.labels['ci.blktests.io/runner-uid'] == variables.owner)
+      message: "CI workload templates must retain their runner ownership."
+    - expression: >-
+        (!variables.isVM || request.namespace in ['{{ runner_namespace }}-vm', 'ci-vm-' + variables.owner]) &&
+        (variables.target.kind != 'Job' || request.namespace in ['{{ runner_namespace }}-build', 'ci-build-' + variables.owner])
+      message: "CI resources must use the namespace assigned to their workload type."
+    - expression: >-
+        (!has(variables.target.metadata.finalizers) ||
+        variables.target.metadata.finalizers.all(f,
+        f in ['foregroundDeletion', 'orphan'] ||
+        (variables.isVM && f in [
+        'kubevirt.io/foregroundDeleteVirtualMachine', 'foregroundDeleteVirtualMachine',
+        'kubevirt.io/virtualMachineControllerFinalize']))) &&
+        (!(variables.target.kind in ['Job', 'VirtualMachine']) ||
+        !has(variables.target.spec.template.metadata.finalizers) ||
+        size(variables.target.spec.template.metadata.finalizers) == 0)
+      message: "CI resources must retain normal controller cleanup."
+    - expression: >-
+        variables.target.kind != 'VirtualMachine' ||
+        (!has(variables.target.spec.instancetype) && !has(variables.target.spec.preference) &&
+        (!has(variables.target.spec.dataVolumeTemplates) || size(variables.target.spec.dataVolumeTemplates) == 0))
+      message: "CI VMs must declare their configuration directly."
+    - expression: >-
+        !variables.isVM ||
+        (has(variables.vm.domain.resources) && has(variables.vm.domain.resources.requests) &&
+        'memory' in variables.vm.domain.resources.requests &&
+        !quantity(variables.vm.domain.resources.requests['memory']).isGreaterThan(quantity('{{ ci_vm_memory_max }}')) &&
+        has(variables.vm.domain.resources.limits) &&
+        'memory' in variables.vm.domain.resources.limits &&
+        'cpu' in variables.vm.domain.resources.limits &&
+        quantity(variables.vm.domain.resources.limits['memory']).isGreaterThan(quantity('0')) &&
+        quantity(variables.vm.domain.resources.limits['cpu']).isGreaterThan(quantity('0')) &&
+        !quantity(variables.vm.domain.resources.limits['memory']).isGreaterThan(quantity('{{ ci_vm_memory_max }}')))
+      message: "VM memory must stay within the configured CI allowance."
+    - expression: >-
+        !variables.isVM || !has(variables.vm.domain.memory) ||
+        ((!has(variables.vm.domain.memory.guest) ||
+        !quantity(variables.vm.domain.memory.guest).isGreaterThan(quantity('{{ ci_vm_memory_max }}'))) &&
+        (!has(variables.vm.domain.memory.maxGuest) ||
+        !quantity(variables.vm.domain.memory.maxGuest).isGreaterThan(quantity('{{ ci_vm_memory_max }}'))))
+      message: "Guest memory and hotplug capacity must stay within the CI allowance."
+    - expression: >-
+        !variables.isVM || !has(variables.vm.domain.cpu) ||
+        ((has(variables.vm.domain.cpu.cores) && variables.vm.domain.cpu.cores > 0 ? variables.vm.domain.cpu.cores : 1) *
+        (has(variables.vm.domain.cpu.threads) && variables.vm.domain.cpu.threads > 0 ? variables.vm.domain.cpu.threads : 1) *
+        (has(variables.vm.domain.cpu.sockets) && variables.vm.domain.cpu.sockets > 0 ? variables.vm.domain.cpu.sockets : 1)
+        <= {{ ci_vm_cpu_max }} &&
+        (has(variables.vm.domain.cpu.cores) && variables.vm.domain.cpu.cores > 0 ? variables.vm.domain.cpu.cores : 1) *
+        (has(variables.vm.domain.cpu.threads) && variables.vm.domain.cpu.threads > 0 ? variables.vm.domain.cpu.threads : 1) *
+        (has(variables.vm.domain.cpu.maxSockets) && variables.vm.domain.cpu.maxSockets > 0 ? variables.vm.domain.cpu.maxSockets : 1)
+        <= {{ ci_vm_cpu_max }})
+      message: "VM CPUs must stay within the configured CI allowance."
+    - expression: >-
+        !variables.isVM || !has(variables.vm.domain.resources) ||
+        ((!has(variables.vm.domain.resources.requests) ||
+        !('cpu' in variables.vm.domain.resources.requests) ||
+        !quantity(variables.vm.domain.resources.requests['cpu']).isGreaterThan(quantity('{{ ci_vm_cpu_max }}'))) &&
+        (!has(variables.vm.domain.resources.limits) ||
+        !('cpu' in variables.vm.domain.resources.limits) ||
+        !quantity(variables.vm.domain.resources.limits['cpu']).isGreaterThan(quantity('{{ ci_vm_cpu_max }}'))))
+      message: "VM CPU reservations and limits must stay within the CI allowance."
+    - expression: >-
+        !variables.isVM ||
+        ((!has(variables.vm.domain.cpu) ||
+        !has(variables.vm.domain.cpu.dedicatedCpuPlacement) || !variables.vm.domain.cpu.dedicatedCpuPlacement) &&
+        (!has(variables.vm.priorityClassName) || variables.vm.priorityClassName == ''))
+      message: "CI VMs must retain shared scheduling."
+    - expression: >-
+        !variables.isVM ||
+        ((!has(variables.vmMetadata.annotations) ||
+        !('hooks.kubevirt.io/hookSidecars' in variables.vmMetadata.annotations) ||
+        variables.vmMetadata.annotations['hooks.kubevirt.io/hookSidecars'] == {{ hook | tojson }}) &&
+        (!has(variables.vm.volumes) || variables.vm.volumes.all(v,
+        !has(v.secret) && !has(v.serviceAccount) && !has(v.hostDisk))))
+      message: "VMs must use the supported CI hooks and volume sources."
+    - expression: >-
+        !variables.isVM ||
+        (has(variables.vm.networks) && size(variables.vm.networks) == 1 &&
+        variables.vm.networks.all(n, has(n.pod) && !has(n.multus)) &&
+        has(variables.vm.domain.devices.interfaces) &&
+        size(variables.vm.domain.devices.interfaces) == 1 &&
+        variables.vm.domain.devices.interfaces.all(i, has(i.masquerade) && !has(i.binding)) &&
+        (!has(variables.vm.terminationGracePeriodSeconds) ||
+        (variables.vm.terminationGracePeriodSeconds >= 0 && variables.vm.terminationGracePeriodSeconds <= 60)))
+      message: "VMs must retain the CI network and shutdown configuration."
+    - expression: >-
+        !variables.isVM ||
+        ((!has(variables.vm.volumes) || size(variables.vm.volumes) <= 8) &&
+        (!has(variables.vm.domain.devices.disks) || size(variables.vm.domain.devices.disks) <= 8) &&
+        (!has(variables.vm.domain.devices.hostDevices) ||
+        (size(variables.vm.domain.devices.hostDevices) <= 16 &&
+        variables.vm.domain.devices.hostDevices.all(d, d.deviceName.contains('/')))) &&
+        (!has(variables.vm.domain.devices.gpus) ||
+        (size(variables.vm.domain.devices.gpus) <= 16 &&
+        variables.vm.domain.devices.gpus.all(d, d.deviceName.contains('/')))) &&
+        (!has(variables.vm.domain.devices.interfaces) || size(variables.vm.domain.devices.interfaces) <= 1) &&
+        (!has(variables.vm.networks) || size(variables.vm.networks) <= 1))
+      message: "VM device counts must stay within the supported CI envelope."
+    - expression: >-
+        !variables.isVM || !has(variables.vm.volumes) ||
+        variables.vm.volumes.all(v,
+        has(v.containerDisk) || has(v.configMap) || has(v.emptyDisk) ||
+        (has(v.cloudInitNoCloud) && !has(v.cloudInitNoCloud.secretRef) &&
+        !has(v.cloudInitNoCloud.networkDataSecretRef)))
+      message: "VMs must use supported workload data volumes."
+    - expression: >-
+        variables.target.kind != 'Job' ||
+        (has(variables.target.spec.template.spec.automountServiceAccountToken) &&
+        !variables.target.spec.template.spec.automountServiceAccountToken &&
+        (!has(variables.target.spec.template.spec.serviceAccountName) ||
+        variables.target.spec.template.spec.serviceAccountName in ['', 'default']))
+      message: "Build Jobs must use the default account without an API token."
+    - expression: >-
+        variables.target.kind != 'Job' ||
+        (has(variables.target.spec.activeDeadlineSeconds) &&
+        variables.target.spec.activeDeadlineSeconds > 0 &&
+        variables.target.spec.activeDeadlineSeconds <= {{ kernel_build_max_duration_seconds | default(10800) }} &&
+        !has(variables.target.spec.template.spec.resources) &&
+        (!has(variables.target.spec.template.spec.priorityClassName) ||
+        variables.target.spec.template.spec.priorityClassName == '') &&
+        (!has(variables.target.spec.template.spec.os) || variables.target.spec.template.spec.os.name == 'linux') &&
+        (!has(variables.target.spec.template.spec.volumes) ||
+        variables.target.spec.template.spec.volumes.all(v, has(v.emptyDir) || has(v.configMap) || has(v.downwardAPI))) &&
+        (!has(variables.target.spec.template.spec.terminationGracePeriodSeconds) ||
+        variables.target.spec.template.spec.terminationGracePeriodSeconds <= 60))
+      message: "Build Jobs must use bounded lifetimes and supported volumes."
+    - expression: >-
+        variables.target.kind != 'Job' ||
+        (variables.target.spec.template.spec.containers.all(c,
+        (!has(c.envFrom) || c.envFrom.all(e, !has(e.secretRef))) &&
+        (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef)))) &&
+        (!has(variables.target.spec.template.spec.initContainers) ||
+        variables.target.spec.template.spec.initContainers.all(c,
+        (!has(c.envFrom) || c.envFrom.all(e, !has(e.secretRef))) &&
+        (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))))))
+      message: "Build Jobs must not consume Kubernetes Secret data."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ci-workloads-{{ runner_namespace }}
+spec:
+  policyName: ci-workloads-{{ runner_namespace }}
+  validationActions: ["Deny"]

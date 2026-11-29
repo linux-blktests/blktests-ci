@@ -18,9 +18,11 @@ spec:
         resources: ["configmaps"]
   matchConditions:
     - name: runner-service-account
-      expression: "request.userInfo.username.matches('^system:serviceaccount:[^:]+:kubevirt-actions-runner$')"
+      expression: >-
+        request.userInfo.username.matches('^system:serviceaccount:[^:]+:kubevirt-actions-runner$') ||
+        request.userInfo.username.matches('^system:serviceaccount:ci-identities-[0-9a-f]{32}:ci-job-[0-9a-f-]+$')
   validations:
-    - expression: "!(request.name in ['disable-hostdev-rom', 'prepare-nvme-devices', 'kernel-image-digests'])"
+    - expression: "!(request.name in ['disable-hostdev-rom', 'prepare-nvme-devices', 'kernel-image-digests', 'mitmproxy-ca-cert'])"
       message: "Runner jobs may not create, change or delete the shared CI ConfigMaps."
 ---
 apiVersion: admissionregistration.k8s.io/v1

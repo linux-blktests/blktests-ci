@@ -112,6 +112,9 @@ spec:
 {% endif %}
           cores: 4
         resources:
+          limits:
+            cpu: "4"
+            memory: 8Gi
           requests:
             memory: 8Gi
       networks:

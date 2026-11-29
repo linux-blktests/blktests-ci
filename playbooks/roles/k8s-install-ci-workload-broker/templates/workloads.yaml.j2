@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+{% for flavor, namespace in [('build', '$BUILD_NAMESPACE'), ('vm', '$VM_NAMESPACE')] %}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ namespace | tojson }}
+  labels:
+    pod-security.kubernetes.io/enforce: {{ 'restricted' if flavor == 'build' else 'privileged' }}
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-workload-broker-reader
+  namespace: {{ namespace | tojson }}
+subjects:
+  - kind: ServiceAccount
+    name: workload-broker
+    namespace: ci-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ci-workload-broker-reader
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: ci-workload
+  namespace: {{ namespace | tojson }}
+spec:
+  hard:
+{% if flavor == 'build' %}
+    pods: "{{ ci_workload_max_builds }}"
+    count/pods: "{{ (ci_workload_max_builds | int) * 5 }}"
+    count/jobs.batch: "{{ (ci_workload_max_builds | int) * 5 }}"
+    count/configmaps: "{{ (ci_workload_max_builds | int) * 10 }}"
+{% else %}
+    count/virtualmachines.kubevirt.io: "{{ ci_vm_max_instances }}"
+    count/virtualmachineinstances.kubevirt.io: "{{ ci_vm_max_instances }}"
+    pods: "{{ (ci_vm_max_instances | int) * 2 }}"
+    count/pods: "{{ (ci_vm_max_instances | int) * 4 }}"
+    count/configmaps: "{{ (ci_vm_max_instances | int) * 10 }}"
+{% endif %}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: workload
+  namespace: {{ namespace | tojson }}
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+{% if flavor == 'vm' %}
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kubevirt
+{% else %}
+  ingress: []
+{% endif %}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+{% for ip in ci_api_ips if ':' not in ip %}
+              - "{{ ip }}/32"
+{% endfor %}
+{% if flavor == 'build' %}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: docker-registry
+          podSelector:
+            matchLabels:
+              app: registry
+      ports: [{protocol: TCP, port: 5000}]
+{% else %}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: "{{ ci_tools_namespace }}"
+          podSelector:
+            matchLabels:
+              app: ci-bin-cache
+      ports: [{protocol: TCP, port: 80}]
+{% endif %}
+{% if mitmproxy_enabled %}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mitmproxy
+          podSelector:
+            matchLabels:
+              app: mitmproxy
+      ports: [{protocol: TCP, port: 8080}]
+{% endif %}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-workload
+  namespace: {{ namespace | tojson }}
+subjects:
+  - kind: ServiceAccount
+    name: "$ACCOUNT"
+    namespace: "$IDENTITY_NAMESPACE"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ci-{{ flavor }}-workload
+{% endfor %}
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: kernel-build
+  namespace: "$BUILD_NAMESPACE"
+spec:
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: "{{ kernel_build_cpu_request }}"
+        memory: "{{ kernel_build_memory_request }}"
+        ephemeral-storage: "{{ kernel_build_ephemeral_storage_request }}"
+      default:
+        cpu: "{{ kernel_build_cpu_limit }}"
+        memory: "{{ kernel_build_memory_limit }}"
+        ephemeral-storage: "{{ kernel_build_ephemeral_storage_limit }}"
+      max:
+        cpu: "{{ kernel_build_cpu_limit }}"
+        memory: "{{ kernel_build_memory_limit }}"
+        ephemeral-storage: "{{ kernel_build_ephemeral_storage_limit }}"
+    - type: Pod
+      max:
+        cpu: "{{ kernel_build_cpu_limit }}"
+        memory: "{{ kernel_build_memory_limit }}"
+        ephemeral-storage: "{{ kernel_build_ephemeral_storage_limit }}"
+{% for config in ci_vm_configmaps.resources %}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ config.metadata.name | tojson }}
+  namespace: "$VM_NAMESPACE"
+data: {{ config.data | default({}) | tojson }}
+{% if config.binaryData is defined %}
+binaryData: {{ config.binaryData | tojson }}
+{% endif %}
+{% if config.metadata.name == 'mitmproxy-ca-cert' %}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mitmproxy-ca-cert
+  namespace: "$BUILD_NAMESPACE"
+data: {{ config.data | tojson }}
+{% endif %}
+{% endfor %}

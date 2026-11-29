@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ci-broker-boundary
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["namespaces", "configmaps", "resourcequotas", "limitranges"]
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["networkpolicies"]
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["rolebindings"]
+  matchConditions:
+    - name: broker
+      expression: "request.userInfo.username == 'system:serviceaccount:ci-system:workload-broker'"
+  variables:
+    - name: target
+      expression: "request.operation == 'DELETE' ? dyn(oldObject) : dyn(object)"
+    - name: owner
+      expression: >-
+        has(variables.target.metadata.labels) &&
+        'ci.blktests.io/runner-uid' in variables.target.metadata.labels
+        ? variables.target.metadata.labels['ci.blktests.io/runner-uid'] : ''
+  validations:
+    - expression: >-
+        variables.owner.matches('^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') &&
+        has(variables.target.metadata.labels) &&
+        'ci.blktests.io/managed' in variables.target.metadata.labels &&
+        variables.target.metadata.labels['ci.blktests.io/managed'] == 'true' &&
+        (variables.target.kind == 'Namespace'
+        ? variables.target.metadata.name in ['ci-vm-' + variables.owner, 'ci-build-' + variables.owner]
+        : request.namespace in ['ci-vm-' + variables.owner, 'ci-build-' + variables.owner])
+      message: "The workload service may only provision its managed workload namespaces."
+    - expression: >-
+        variables.target.kind != 'Namespace' ||
+        !variables.target.metadata.name.startsWith('ci-build-') ||
+        ('pod-security.kubernetes.io/enforce' in variables.target.metadata.labels &&
+        variables.target.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted' &&
+        'pod-security.kubernetes.io/enforce-version' in variables.target.metadata.labels &&
+        variables.target.metadata.labels['pod-security.kubernetes.io/enforce-version'] == 'latest')
+      message: "Build namespaces must enforce the current restricted pod policy."
+    - expression: >-
+        variables.target.kind != 'RoleBinding' ||
+        (variables.target.roleRef.kind == 'ClusterRole' &&
+        size(variables.target.subjects) == 1 &&
+        variables.target.subjects[0].kind == 'ServiceAccount' &&
+        ((variables.target.roleRef.name == (request.namespace.startsWith('ci-vm-') ? 'ci-vm-workload' : 'ci-build-workload') &&
+        variables.target.subjects[0].name == 'ci-job-' + variables.owner &&
+        variables.target.subjects[0].namespace.matches('^ci-identities-[0-9a-f]{32}$')) ||
+        (variables.target.roleRef.name == 'ci-workload-broker-reader' &&
+        variables.target.subjects[0].name == 'workload-broker' &&
+        variables.target.subjects[0].namespace == 'ci-system')))
+      message: "The workload service may only bind the matching workload account and role."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ci-broker-boundary
+spec:
+  policyName: ci-broker-boundary
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ci-runner-container-count
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        ci.blktests.io/runner-set: "true"
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        size(object.spec.containers) <= 4 &&
+        (!has(object.spec.initContainers) || size(object.spec.initContainers) <= 4)
+      message: "CI runner pods may contain at most four regular and four init containers."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ci-runner-container-count
+spec:
+  policyName: ci-runner-container-count
+  validationActions: ["Deny"]

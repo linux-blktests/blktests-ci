@@ -50,6 +50,17 @@ kernel_build_max_pods: 4
 kernel_build_ephemeral_storage_request: "40Gi"
 kernel_build_ephemeral_storage_limit: "80Gi"
 
+# Maximum concurrent workloads per runner pod and the allowance of each VM.
+# Two VMs let one job run a target and a host, for example for blktests.
+ci_vm_max_instances: 2
+ci_vm_cpu_max: 8
+ci_vm_memory_max: "16Gi"
+ci_workload_max_builds: 1
+ci_workload_max_session_seconds: 86400
+# Explicit private endpoints needed by runner jobs, for example an on-premise
+# GitLab server. Entries contain cidr and ports, as for mitmproxy_private_egress.
+ci_runner_private_egress: []
+
 #gitlab-runner
 # Optional: GitLab Runner support, deployed in parallel to the GitHub ARC path
 # via playbooks/setup-gitlab-runner-scale-set.yaml. Nothing here is used unless

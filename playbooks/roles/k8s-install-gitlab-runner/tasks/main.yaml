@@ -37,6 +37,17 @@
   set_fact:
     use_token: "{{ gitlab_runner_token | default('') | length > 0 }}"
 
+- name: "Apply CI workload admission and VM quota"
+  kubernetes.core.k8s:
+    state: present
+    template: "{{ playbook_dir }}/roles/k8s-install-kubevirt-actions-runner-controller/templates/{{ item }}"
+  vars:
+    runner_namespace: "gl-runner-{{ runner_set_name }}"
+    runner_identity_namespace: "ci-identities-{{ (('gl-runner-' ~ runner_set_name) | hash('sha256'))[:32] }}"
+  loop:
+    - ci-workload-policy.yaml.j2
+    - vm-quota.yaml.j2
+
 - name: "Check for existing gitlab-runner-secret (reuse on redeploy)"
   no_log: true
   kubernetes.core.k8s_info:
@@ -315,6 +326,13 @@
     state: directory
 
 - name: "Generate gitlab-runner-values.yaml from template"
+  include_role:
+    name: k8s-install-ci-workload-broker
+    tasks_from: client
+  vars:
+    ci_runner_namespace: "gl-runner-{{ runner_set_name }}"
+
+- name: "Render gitlab-runner-values.yaml"
   template:
     src: gitlab-runner-values.yaml.j2
     dest: "{{ ansible_tmp_dir }}/gitlab-runner-values.yaml"

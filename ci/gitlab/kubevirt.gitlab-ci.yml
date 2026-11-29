@@ -70,31 +70,36 @@
     INPUT_ROOT_FLAGS: "$KUBEVIRT_ROOT_FLAGS"
     # Keep kernel artifacts inside the workspace so they can be uploaded.
     KERNEL_ARTIFACTS_DIR: "$CI_PROJECT_DIR/kernel-artifacts"
+    KUBEVIRT_RUNTIME_DIR: "$CI_PROJECT_DIR/.kubevirt-runner"
+    TEMPLATES_DIR: "$CI_PROJECT_DIR/.kubevirt-runner/templates"
   before_script:
     # Refresh the kubevirt logic (entrypoint, vars.sh, VM templates) from the
     # main branch of the upstream repo so changes are picked up without
-    # rebuilding the runner image. Overwrites the image-baked copy in place; if
-    # the clone fails the baked copy is used as a fallback.
+    # rebuilding the runner image. Refresh a writable copy in the workspace;
+    # if the clone fails, use the image-baked logic.
     - |
+      mkdir -p "$KUBEVIRT_RUNTIME_DIR"
+      cp -R /opt/kubevirt-runner/. "$KUBEVIRT_RUNTIME_DIR/"
       src="$(mktemp -d)"
       if git clone --depth 1 --branch main https://github.com/linux-blktests/blktests-ci.git "$src"; then
-        install -m 0755 "$src/.github/actions/kubevirt-action/entrypoint.sh" /opt/kubevirt-runner/entrypoint.sh
-        install -m 0755 "$src/.github/actions/kubevirt-action/vars.sh"       /opt/kubevirt-runner/vars.sh
-        install -m 0644 "$src/.github/actions/kubevirt-action/registry.sh"   /opt/kubevirt-runner/registry.sh
-        install -m 0644 "$src"/playbooks/roles/k8s-install-kubevirt-actions-runner-controller/templates/vm.yaml.j2 "$src"/playbooks/roles/k8s-install-kubevirt-actions-runner-controller/templates/vm-init.sh.j2 "$src"/playbooks/roles/k8s-install-kubevirt-actions-runner-controller/templates/vm-init-freebsd.sh.j2 /opt/kubevirt-runner/templates/
+        install -m 0755 "$src/.github/actions/kubevirt-action/entrypoint.sh" "$KUBEVIRT_RUNTIME_DIR/entrypoint.sh"
+        install -m 0755 "$src/.github/actions/kubevirt-action/vars.sh" "$KUBEVIRT_RUNTIME_DIR/vars.sh"
+        install -m 0644 "$src/.github/actions/kubevirt-action/registry.sh" "$KUBEVIRT_RUNTIME_DIR/registry.sh"
+        install -m 0644 "$src/.github/actions/kubevirt-action/runner-identity.sh" "$KUBEVIRT_RUNTIME_DIR/runner-identity.sh"
+        install -m 0644 "$src"/playbooks/roles/k8s-install-kubevirt-actions-runner-controller/templates/vm.yaml.j2 "$src"/playbooks/roles/k8s-install-kubevirt-actions-runner-controller/templates/vm-init.sh.j2 "$src"/playbooks/roles/k8s-install-kubevirt-actions-runner-controller/templates/vm-init-freebsd.sh.j2 "$KUBEVIRT_RUNTIME_DIR/templates/"
         echo "kubevirt CI logic synced from linux-blktests/blktests-ci@main"
       else
         echo "WARNING: failed to clone linux-blktests/blktests-ci@main; using image-baked logic."
       fi
       rm -rf "$src"
-    - /opt/kubevirt-runner/entrypoint.sh install_requirements
+    - '"$KUBEVIRT_RUNTIME_DIR/entrypoint.sh" install_requirements'
   script:
-    - /opt/kubevirt-runner/entrypoint.sh run_ssh_cmds
+    - '"$KUBEVIRT_RUNTIME_DIR/entrypoint.sh" run_ssh_cmds'
   after_script:
-    - /opt/kubevirt-runner/entrypoint.sh extract_test_artifacts_for_upload "$KUBEVIRT_ARTIFACT_UPLOAD_DIR" || true
-    - /opt/kubevirt-runner/entrypoint.sh extract_dmesg_logs || true
-    - /opt/kubevirt-runner/entrypoint.sh extract_kernel_artifacts || true
-    - /opt/kubevirt-runner/entrypoint.sh cleanup_vm || true
+    - '"$KUBEVIRT_RUNTIME_DIR/entrypoint.sh" extract_test_artifacts_for_upload "$KUBEVIRT_ARTIFACT_UPLOAD_DIR" || true'
+    - '"$KUBEVIRT_RUNTIME_DIR/entrypoint.sh" extract_dmesg_logs || true'
+    - '"$KUBEVIRT_RUNTIME_DIR/entrypoint.sh" extract_kernel_artifacts || true'
+    - '"$KUBEVIRT_RUNTIME_DIR/entrypoint.sh" cleanup_vm || true'
   artifacts:
     when: always
     paths:

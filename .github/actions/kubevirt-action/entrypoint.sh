@@ -208,6 +208,10 @@ function resolve_host_devices() {
     for dev in "${DEVICES[@]}"; do
       dev=$(echo "$dev" | xargs) # trim whitespace
       [ -z "$dev" ] && continue
+      if [[ ! $dev =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ || ${#dev} -gt 63 ]]; then
+        echo "ERROR: host device names must be DNS labels." >&2
+        return 1
+      fi
       local count=${device_counters[$dev]:-0}
       device_counters[$dev]=$((count + 1))
       local name="${dev}-${count}"

@@ -21,11 +21,15 @@ apiVersion: kubevirt.io/v1
 kind: VirtualMachine
 metadata:
   name: {{ vm_name }}
+  labels:
+    ci.blktests.io/runner-uid: {{ runner_uid | tojson }}
 spec:
   runStrategy: Always
   template:
     metadata:
       name: runner
+      labels:
+        ci.blktests.io/runner-uid: {{ runner_uid | tojson }}
 {% if host_devices %}
       annotations:
         # A passed-through SAS HBA carries a legacy option ROM that SeaBIOS runs

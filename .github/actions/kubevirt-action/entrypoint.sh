@@ -18,22 +18,7 @@ function _norm_ver() {
 }
 
 function get_vm_namespace() {
-  if [[ -n ${KUBEVIRT_VM_NAMESPACE:-} ]]; then
-    printf '%s\n' "$KUBEVIRT_VM_NAMESPACE"
-    return
-  fi
-  local namespace_file=/var/run/secrets/kubernetes.io/serviceaccount/namespace
-  if [[ ! -r $namespace_file ]]; then
-    echo "ERROR: cannot determine the VM namespace; $namespace_file is missing or unreadable." >&2
-    return 1
-  fi
-  local namespace
-  namespace=$(<"$namespace_file")
-  if [[ -z $namespace ]]; then
-    echo "ERROR: cannot determine the VM namespace; $namespace_file is empty." >&2
-    return 1
-  fi
-  printf '%s-vm\n' "$namespace"
+  python3 /ci/credentials/client.py vm_namespace
 }
 
 # Download <url> and install it onto PATH as <name> (executable).
@@ -248,6 +233,11 @@ function dump_vm_diagnostics() {
 }
 
 function run_ssh_cmds() {
+  local runner_uid
+  runner_uid=$(bash "$(dirname "$0")/runner-identity.sh") || {
+    echo "ERROR: a pod-bound runner credential is required." >&2
+    return 1
+  }
   if [ ! -f ./identity ]; then
     ssh-keygen -b 2048 -t rsa -f ./identity -q -N ""
   fi
@@ -307,16 +297,21 @@ EOF
     kubectl create configmap ${vm_name}-cloud-init -n "$vm_namespace" \
       --from-file=user-data=user-data \
       --from-file=meta-data=meta-data \
-      --dry-run=client -o yaml | kubectl apply -n "$vm_namespace" -f -
+      --dry-run=client -o json |
+      jq --arg uid "$runner_uid" '.metadata.labels["ci.blktests.io/runner-uid"]=$uid' |
+      kubectl create -n "$vm_namespace" -f -
   else
     j2 ${TEMPLATES_DIR}/vm-init.sh.j2 -o init.sh
-    kubectl create configmap ${vm_name}-cloud-init -n "$vm_namespace" --from-file=init.sh=init.sh --dry-run=client -o yaml | kubectl apply -n "$vm_namespace" -f -
+    kubectl create configmap "${vm_name}-cloud-init" -n "$vm_namespace" --from-file=init.sh=init.sh --dry-run=client -o json |
+      jq --arg uid "$runner_uid" '.metadata.labels["ci.blktests.io/runner-uid"]=$uid' |
+      kubectl create -n "$vm_namespace" -f -
   fi
 
   # Write YAML data file for VM template rendering (host_devices is a JSON
   # array which is valid YAML, so j2 parses it into a native list of dicts)
   cat > vm-data.yaml << EOF
 vm_name: "${vm_name}"
+runner_uid: "${runner_uid}"
 architecture: "${architecture}"
 kernel_version: "${kernel_version}"
 kernel_image_digest: "${kernel_image_digest}"
@@ -431,8 +426,7 @@ function extract_dmesg_logs() {
   kubectl describe vmi $vm_name -n "$vm_namespace" > ./dmesg-logs/vmi-description.log
   vmi_uid=$(kubectl get vmi "${vm_name}" -n "$vm_namespace" -o jsonpath='{.metadata.uid}')
   log_pod_name=$(kubectl get pods -l kubevirt.io/created-by="${vmi_uid}" -n "$vm_namespace" -o jsonpath='{.items[0].metadata.name}')
-  since_time=$(kubectl get pods -l kubevirt.io/created-by="${vmi_uid}" -n "$vm_namespace" --no-headers | awk 'NR==1{print $5}' | xargs)
-  logcli --addr=http://loki.logging.svc.cluster.local:3100 query "{container=\"guest-console-log\", pod=\"${log_pod_name}\"}" --limit=0 --since=${since_time} > ./dmesg-logs/dmesg.log
+  python3 /ci/credentials/client.py logs "$log_pod_name" ./dmesg-logs/dmesg.log
 }
 
 function cleanup_vm() {

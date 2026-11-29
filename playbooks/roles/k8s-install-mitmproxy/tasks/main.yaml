@@ -22,6 +22,7 @@
   changed_when: false
 
 - name: "Check if mitmproxy CA secret already exists"
+  no_log: true
   kubernetes.core.k8s_info:
     kind: Secret
     name: mitmproxy-ca
@@ -29,6 +30,7 @@
   register: existing_ca_secret
 
 - name: "Generate and store mitmproxy CA certificate"
+  no_log: true
   when: existing_ca_secret.resources | length == 0
   block:
     - name: "Create temp directory for CA generation"
@@ -98,6 +100,7 @@
         state: absent
 
 - name: "Ensure mitmproxy CA cert ConfigMap exists (from existing Secret)"
+  no_log: true
   when: existing_ca_secret.resources | length > 0
   block:
     - name: "Extract CA cert from existing Secret"
@@ -126,6 +129,23 @@
           data:
             mitmproxy-ca-cert.pem: "{{ existing_ca_cert }}"
             ca-certificates.crt: "{{ system_ca_bundle.stdout ~ '\n' ~ existing_ca_cert }}"
+
+- name: "Install CI proxy policy"
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: ci-proxy-policy
+        namespace: mitmproxy
+      data:
+        public-egress.py: "{{ lookup('file', role_path + '/templates/public-egress.py') }}"
+
+- name: "Apply CI proxy network policy"
+  kubernetes.core.k8s:
+    state: present
+    template: ../templates/network-policy.yaml.j2
 
 - name: "Deploy mitmproxy"
   kubernetes.core.k8s:

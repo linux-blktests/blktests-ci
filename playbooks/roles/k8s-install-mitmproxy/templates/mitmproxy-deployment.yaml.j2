@@ -18,6 +18,8 @@ spec:
     metadata:
       labels:
         app: mitmproxy
+      annotations:
+        checksum/policy: "{{ lookup('file', role_path + '/templates/public-egress.py') | hash('sha256') }}"
     spec:
       initContainers:
         - name: init-ca-certs
@@ -37,6 +39,8 @@ spec:
           image: mitmproxy/mitmproxy:{{ mitmproxy_version }}
           command: ["mitmdump"]
           args:
+            - "-s"
+            - "/etc/ci-proxy/public-egress.py"
             - "--set"
             - "confdir=/ca-certs"
             - "--set"
@@ -47,13 +51,22 @@ spec:
             - "8080"
           ports:
             - containerPort: 8080
+          env:
+            - name: CI_PROXY_PRIVATE_EGRESS
+              value: {{ mitmproxy_private_egress | tojson | tojson }}
           volumeMounts:
+            - name: ci-proxy-policy
+              mountPath: /etc/ci-proxy
+              readOnly: true
             - name: ca-certs
               mountPath: /ca-certs
             - name: corporate-ca
               mountPath: /corporate-ca
               readOnly: true
       volumes:
+        - name: ci-proxy-policy
+          configMap:
+            name: ci-proxy-policy
         - name: mitmproxy-ca-secret
           secret:
             secretName: mitmproxy-ca

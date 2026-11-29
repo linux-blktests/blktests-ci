@@ -83,10 +83,11 @@ runs:
       if: ${{ always() }}
     - name: Extract test artifacts for upload
       id: extract_artifact
-      run: ${GITHUB_ACTION_PATH}/entrypoint.sh extract_test_artifacts_for_upload "${{ inputs.vm_artifact_upload_dir }}"
+      run: '"${GITHUB_ACTION_PATH}/entrypoint.sh" extract_test_artifacts_for_upload "$INPUT_VM_ARTIFACT_UPLOAD_DIR"'
       shell: bash
       env:
         GITHUB_ACTION_PATH: "${{ github.action_path }}"
+        INPUT_VM_ARTIFACT_UPLOAD_DIR: "${{ inputs.vm_artifact_upload_dir }}"
       if: ${{ always() && inputs.vm_artifact_upload_dir != '' }}
     - name: Upload artifacts
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 #v7.0.2

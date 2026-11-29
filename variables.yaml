@@ -42,6 +42,8 @@ arc_runner_image: "ghcr.io/linux-blktests/blktests-arc-runner:latest"
 # next 10Gi; the limit is twice the request.
 # MAKE_JOBS defaults to nproc, capped at KERNEL_BUILD_MEMORY_LIMIT_GIB when set.
 kernel_build_cpu_request: "4"
+kernel_build_cpu_limit: "8"
+kernel_build_max_duration_seconds: 10800
 kernel_build_memory_request: "8Gi"
 kernel_build_memory_limit: "16Gi"
 kernel_build_max_pods: 4

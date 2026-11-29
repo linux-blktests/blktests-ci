@@ -34,13 +34,16 @@ spec:
         memory: "{{ kernel_build_memory_request }}"
         ephemeral-storage: "{{ kernel_build_ephemeral_storage_request }}"
       default:
+        cpu: "{{ kernel_build_cpu_limit }}"
         memory: "{{ kernel_build_memory_limit }}"
         ephemeral-storage: "{{ kernel_build_ephemeral_storage_limit }}"
       max:
+        cpu: "{{ kernel_build_cpu_limit }}"
         memory: "{{ kernel_build_memory_limit }}"
         ephemeral-storage: "{{ kernel_build_ephemeral_storage_limit }}"
     - type: Pod
       max:
+        cpu: "{{ kernel_build_cpu_limit }}"
         memory: "{{ kernel_build_memory_limit }}"
         ephemeral-storage: "{{ kernel_build_ephemeral_storage_limit }}"
 ---

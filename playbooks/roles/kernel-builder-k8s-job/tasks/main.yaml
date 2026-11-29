@@ -185,16 +185,12 @@
       extra_ca_cert=$(cat "$EXTRA_CA_CERT_PATH")
       set -- --build-arg "EXTRA_CA_CERT=$extra_ca_cert"
     fi
-    meta=$(mktemp)
-    trap 'rm -f "$meta"' EXIT
-    docker build --push --metadata-file "$meta" \
+    python3 {{ (playbook_dir + '/../ci/publish-image.py') | quote }} linux-kernel-builder -- \
       --build-arg http_proxy \
       --build-arg https_proxy \
       --build-arg no_proxy \
       "$@" \
-      -t {{ registry_ip }}:32000/linux-kernel-builder:latest \
-      -f Dockerfile.linux-kernel-builder . >&2
-    python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$meta"
+      -f Dockerfile.linux-kernel-builder .
   args:
     chdir: ./roles/kernel-builder-k8s-job/templates/
   environment:

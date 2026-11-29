@@ -46,7 +46,8 @@
             delete:
               enabled: true
           http:
-            addr: :5000
+            addr: 127.0.0.1:5001
+            relativeurls: true
             headers:
               X-Content-Type-Options: [nosniff]
           health:
@@ -54,6 +55,18 @@
               enabled: true
               interval: 10s
               threshold: 3
+
+- name: "Create registry gateway configuration"
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: registry-gateway
+        namespace: docker-registry
+      data:
+        nginx.conf: "{{ lookup('file', role_path + '/templates/registry-gateway.conf') }}"
 
 - name: "Create PersistentVolumeClaim for container registry"
   kubernetes.core.k8s:
@@ -83,6 +96,8 @@
         namespace: docker-registry
       spec:
         replicas: 1
+        strategy:
+          type: Recreate
         selector:
           matchLabels:
             app: registry
@@ -90,18 +105,56 @@
           metadata:
             labels:
               app: registry
+            annotations:
+              checksum/gateway: "{{ lookup('file', role_path + '/templates/registry-gateway.conf') | hash('sha256') }}"
           spec:
             containers:
             - name: registry
               image: registry:2
               ports:
-              - containerPort: 5000
+              - containerPort: 5001
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+                seccompProfile:
+                  type: RuntimeDefault
               volumeMounts:
               - name: storage
                 mountPath: /var/lib/registry
               - name: registry-config
                 mountPath: /etc/docker/registry
                 readOnly: true
+            - name: gateway
+              image: "{{ private_registry_gateway_image }}"
+              command: ["nginx", "-g", "daemon off;"]
+              ports:
+                - containerPort: 5000
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 101
+                runAsGroup: 101
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+                seccompProfile:
+                  type: RuntimeDefault
+              resources:
+                requests:
+                  cpu: "100m"
+                  memory: "32Mi"
+                limits:
+                  cpu: "1"
+                  memory: "128Mi"
+              readinessProbe:
+                httpGet:
+                  path: /v2/
+                  port: 5000
+              volumeMounts:
+                - name: registry-gateway
+                  mountPath: /etc/nginx/nginx.conf
+                  subPath: nginx.conf
+                  readOnly: true
             volumes:
             - name: storage
               persistentVolumeClaim:
@@ -109,6 +162,9 @@
             - name: registry-config
               configMap:
                 name: registry-config
+            - name: registry-gateway
+              configMap:
+                name: registry-gateway
 
 - name: Expose Docker registry service
   kubernetes.core.k8s:
@@ -139,6 +195,11 @@
     state: present
     template: ../templates/docker-registry-rbac.yaml
 
+- name: "Wait for the registry gateway"
+  ansible.builtin.command:
+    argv: [kubectl, rollout, status, deployment/registry, -n, docker-registry, "--timeout=300s"]
+  changed_when: false
+
 - name: "Deploy cronjob to delete linux-kernel-containerdisks older than {{ private_container_registry_retention_days }} days"
   kubernetes.core.k8s:
     state: present
@@ -164,15 +225,29 @@
                     - -c
                     - |
                       set -e
-                      REGISTRY_HOST="registry-service.docker-registry.svc.cluster.local:80"
+                      POD=$(kubectl get pod -n docker-registry -l app=registry -o jsonpath='{.items[0].metadata.name}')
+                      kubectl port-forward -n docker-registry --address=127.0.0.1 "pod/$POD" 15001:5001 >/tmp/registry-forward.log 2>&1 &
+                      forward_pid=$!
+                      trap 'kill "$forward_pid" 2>/dev/null || true' EXIT
+                      REGISTRY_HOST="127.0.0.1:15001"
+                      ready=false
+                      for attempt in $(seq 1 30); do
+                        if curl -fsS "http://$REGISTRY_HOST/v2/" >/dev/null; then
+                          ready=true
+                          break
+                        fi
+                        kill -0 "$forward_pid" || exit 1
+                        sleep 1
+                      done
+                      "$ready" || exit 1
                       REPOSITORY="linux-kernel-containerdisk"
                       DAYS={{ private_container_registry_retention_days }}
                       NOW=$(date +%s)
                       ACCEPT="application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
 
                       echo "Fetching tags for $REPOSITORY..."
-                      for tag in $(curl -s -u $USER:$PASS http://$REGISTRY_HOST/v2/$REPOSITORY/tags/list | jq -r '.tags[] // empty'); do
-                        manifest=$(curl -s -u $USER:$PASS -H "Accept: $ACCEPT" \
+                      for tag in $(curl -fsS http://$REGISTRY_HOST/v2/$REPOSITORY/tags/list | jq -r '.tags[] // empty'); do
+                        manifest=$(curl -fsS -H "Accept: $ACCEPT" \
                           http://$REGISTRY_HOST/v2/$REPOSITORY/manifests/$tag)
                         media_type=$(echo "$manifest" | jq -r '.mediaType // empty')
                         case "$media_type" in
@@ -182,7 +257,7 @@
                               echo "Skipping $tag (no image manifest in index)"
                               continue
                             fi
-                            image_manifest=$(curl -s -u $USER:$PASS -H "Accept: $ACCEPT" \
+                            image_manifest=$(curl -fsS -H "Accept: $ACCEPT" \
                               http://$REGISTRY_HOST/v2/$REPOSITORY/manifests/$child)
                             ;;
                           *)
@@ -192,7 +267,7 @@
                         cfg=$(echo "$image_manifest" | jq -r '.config.digest // empty')
                         created=""
                         if [ -n "$cfg" ]; then
-                          created=$(curl -s -u $USER:$PASS http://$REGISTRY_HOST/v2/$REPOSITORY/blobs/$cfg | jq -r '.created // empty')
+                          created=$(curl -fsS http://$REGISTRY_HOST/v2/$REPOSITORY/blobs/$cfg | jq -r '.created // empty')
                         fi
                         if [ -z "$created" ]; then
                           echo "Skipping $tag (no created date)"
@@ -205,7 +280,7 @@
                         fi
                         age=$(( (NOW - ts) / 86400 ))
                         if [ $age -gt $DAYS ]; then
-                          digest=$(curl -sI -u $USER:$PASS \
+                          digest=$(curl -fsSI \
                             -H "Accept: $ACCEPT" \
                             http://$REGISTRY_HOST/v2/$REPOSITORY/manifests/$tag \
                             | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}' | tr -d '\r')
@@ -224,17 +299,16 @@
                           # so we prune the children of this index explicitly.
                           for child_digest in $(echo "$manifest" | jq -r '.manifests[]?.digest // empty'); do
                             echo "  deleting child manifest $child_digest"
-                            curl -s -u $USER:$PASS -X DELETE http://$REGISTRY_HOST/v2/$REPOSITORY/manifests/$child_digest
+                            curl -fsS -X DELETE http://$REGISTRY_HOST/v2/$REPOSITORY/manifests/$child_digest
                           done
-                          curl -s -u $USER:$PASS -X DELETE http://$REGISTRY_HOST/v2/$REPOSITORY/manifests/$digest
+                          curl -fsS -X DELETE http://$REGISTRY_HOST/v2/$REPOSITORY/manifests/$digest
                         else
                           echo "Keeping $tag (age: $age days)"
                         fi
                       done
 
                       echo "Running garbage collection..."
-                      POD=$(kubectl get pod -n docker-registry -l app=registry -o jsonpath='{.items[0].metadata.name}')
-                      kubectl exec -n docker-registry $POD -- registry garbage-collect /etc/docker/registry/config.yml
+                      kubectl exec -n docker-registry "$POD" -c registry -- registry garbage-collect /etc/docker/registry/config.yml
 
 
 # TOOD: on local machine where docker image should be pushed from

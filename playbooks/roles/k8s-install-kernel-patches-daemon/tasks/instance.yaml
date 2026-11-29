@@ -8,10 +8,12 @@
 # `instance` set to one entry of kpd_instances.
 
 - name: "Template kpd configuration file for {{ instance.name }}"
+  no_log: true
   set_fact:
     kpd_config_json: "{{ lookup('template', '../templates/kpd-config.json.j2') }}"
 
 - name: "Create kpd-{{ instance.name }}-config Secret"
+  no_log: true
   kubernetes.core.k8s:
     state: present
     definition:

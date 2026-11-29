@@ -77,6 +77,7 @@
   when: use_github_app | bool
 
 - name: "Check for existing github-config-secret (reuse on redeploy)"
+  no_log: true
   kubernetes.core.k8s_info:
     api_version: v1
     kind: Secret
@@ -93,6 +94,7 @@
   when: not (use_github_app | bool)
 
 - name: "Refuse to reuse a PAT-based github-config-secret"
+  no_log: true
   ansible.builtin.assert:
     that:
       - "'github_token' not in (existing_github_secret.resources[0].data | default({}))"
@@ -249,6 +251,7 @@
 
 
 - name: "Create Kubernetes secret for GitHub App auth of {{ runner_set_name }}"
+  no_log: true
   kubernetes.core.k8s:
     state: present
     force: true

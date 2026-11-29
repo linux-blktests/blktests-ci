@@ -38,6 +38,7 @@
     use_token: "{{ gitlab_runner_token | default('') | length > 0 }}"
 
 - name: "Check for existing gitlab-runner-secret (reuse on redeploy)"
+  no_log: true
   kubernetes.core.k8s_info:
     api_version: v1
     kind: Secret
@@ -90,6 +91,7 @@
   when: mitmproxy_enabled
 
 - name: "Create the runner authentication token secret for {{ runner_set_name }}"
+  no_log: true
   kubernetes.core.k8s:
     state: present
     definition:

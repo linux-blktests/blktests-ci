@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ ci_runner_namespace | tojson }}
+  labels:
+    ci.blktests.io/runner-set: "true"
+    ci.blktests.io/accept-workloads: "true"
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ ci_identity_namespace | tojson }}
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-workload-broker-ca
+  namespace: {{ ci_runner_namespace | tojson }}
+data:
+  ca.crt: {{ (ci_broker_tls.resources[0].data['tls.crt'] | b64decode) | tojson }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ci-workload-settings
+  namespace: {{ ci_runner_namespace | tojson }}
+data:
+  settings.json: {{ ci_workload_settings | tojson | tojson }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-workload-source
+  namespace: {{ ci_runner_namespace | tojson }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["ci-workload-settings"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-workload-source
+  namespace: {{ ci_runner_namespace | tojson }}
+subjects:
+  - kind: ServiceAccount
+    name: workload-broker
+    namespace: ci-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-workload-source
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-workload-identities
+  namespace: {{ ci_identity_namespace | tojson }}
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts", "secrets"]
+    verbs: ["create", "get", "delete"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts/token"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-workload-identities
+  namespace: {{ ci_identity_namespace | tojson }}
+subjects:
+  - kind: ServiceAccount
+    name: workload-broker
+    namespace: ci-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-workload-identities
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kernel-image-digests-{{ ci_identity_namespace }}
+  namespace: gh-runner-kernel-builder
+subjects:
+  - kind: Group
+    name: system:serviceaccounts:{{ ci_identity_namespace }}
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kernel-image-digests-reader

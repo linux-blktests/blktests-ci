@@ -35,7 +35,38 @@ spec:
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
-            except: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8"]
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+{% for ip in k8s_api_ips | default([]) if ':' not in ip %}
+              - "{{ ip }}/32"
+{% endfor %}
+{% if netpol_allow_broker | default(false) %}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ci-system
+          podSelector:
+            matchLabels:
+              app: ci-workload-broker
+      ports: [{protocol: TCP, port: 8443}]
+{% for endpoint in ci_runner_private_egress %}
+    - to:
+        - ipBlock:
+            cidr: {{ endpoint.cidr | tojson }}
+      ports:
+{% for port in endpoint.ports %}
+        - {protocol: TCP, port: {{ port }}}
+{% endfor %}
+{% endfor %}
+{% endif %}
 {% if netpol_allow_api %}
     - to:
 {% for ip in k8s_api_ips %}

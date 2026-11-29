@@ -33,16 +33,7 @@ cleanup_build_temp_dir() {
 trap cleanup_build_temp_dir EXIT
 
 get_build_namespace() {
-  if [[ -n ${KERNEL_BUILD_NAMESPACE:-} ]]; then
-    printf '%s\n' "$KERNEL_BUILD_NAMESPACE"
-    return
-  fi
-  local namespace_file=/var/run/secrets/kubernetes.io/serviceaccount/namespace
-  [[ -r $namespace_file ]] || fail "cannot determine the runner namespace"
-  local namespace
-  namespace=$(<"$namespace_file")
-  [[ -n $namespace ]] || fail "runner namespace file is empty"
-  printf '%s-build\n' "$namespace"
+  python3 /ci/credentials/client.py build_namespace
 }
 
 runner_architecture() {
@@ -157,7 +148,9 @@ build() {
   deadline="${KERNEL_BUILD_TIMEOUT_SECONDS:-10800}"
   [[ $deadline =~ ^[0-9]+$ && $deadline -gt 0 ]] || fail "KERNEL_BUILD_TIMEOUT_SECONDS must be a positive integer"
 
-  local data_file job_file proxy_https proxy_http proxy_no
+  local data_file job_file proxy_https proxy_http proxy_no runner_uid
+  runner_uid=$(bash "${action_dir}/../kubevirt-action/runner-identity.sh") ||
+    fail "a pod-bound runner credential is required"
   build_temp_dir=$(mktemp -d)
   data_file="${build_temp_dir}/job-data.json"
   job_file="${build_temp_dir}/job.yaml"
@@ -193,7 +186,9 @@ build() {
       '{job_name:$job_name,namespace:$namespace,builder_image:$builder_image,kernel_tree:$kernel_tree,kernel_ref:$kernel_ref,architecture:$architecture,kernel_tag_overwrite:$kernel_tag_overwrite,active_deadline_seconds:$active_deadline_seconds}' \
       > "$data_file"
   fi
-  j2 "$template_dir/kernel-build-job.yaml.j2" "$data_file" -o "$job_file"
+  local owned_data="${build_temp_dir}/owned-data.json"
+  jq --arg runner_uid "$runner_uid" '. + {runner_uid:$runner_uid}' "$data_file" > "$owned_data"
+  j2 "$template_dir/kernel-build-job.yaml.j2" "$owned_data" -o "$job_file"
   kubectl create -f "$job_file"
   local job_uid
   job_uid=$(kubectl get job "$job_name" -n "$namespace" -o jsonpath='{.metadata.uid}')
@@ -204,8 +199,9 @@ build() {
     --from-file="${template_dir}/get-base-kernel-artifacts.sh" \
     --from-file="${action_dir}/../kubevirt-action/registry.sh" \
     --dry-run=client -o json |
-    jq --arg name "$job_name" --arg uid "$job_uid" \
-      '.metadata.ownerReferences=[{apiVersion:"batch/v1",kind:"Job",name:$name,uid:$uid}]' |
+    jq --arg name "$job_name" --arg uid "$job_uid" --arg runner_uid "$runner_uid" \
+      '.metadata.ownerReferences=[{apiVersion:"batch/v1",kind:"Job",name:$name,uid:$uid}]
+       | .metadata.labels["ci.blktests.io/runner-uid"]=$runner_uid' |
     kubectl create -f -
 
   local KERNEL_BUILD_POD_NAME='' KERNEL_BUILD_POD_JSON=''

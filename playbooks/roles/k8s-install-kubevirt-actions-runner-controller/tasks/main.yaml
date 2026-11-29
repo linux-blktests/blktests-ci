@@ -63,6 +63,17 @@
     kind: Namespace
     state: present
 
+- name: "Apply CI workload admission and VM quota"
+  kubernetes.core.k8s:
+    state: present
+    template: "{{ item }}"
+  vars:
+    runner_namespace: "gh-runner-{{ runner_set_name }}"
+    runner_identity_namespace: "ci-identities-{{ (('gh-runner-' ~ runner_set_name) | hash('sha256'))[:32] }}"
+  loop:
+    - ../templates/ci-workload-policy.yaml.j2
+    - ../templates/vm-quota.yaml.j2
+
 - name: "Infer authentication method from prompted values"
   set_fact:
     use_github_app: "{{ (arc_github_app_id | default('') | length > 0) or (arc_github_app_installation_id | default('') | string | length > 0 and arc_github_app_installation_id | default('') | string != '') or (arc_github_app_private_key_path | default('') | length > 0) }}"
@@ -412,6 +423,13 @@
   file:
     path: "{{ ansible_tmp_dir }}"
     state: directory
+
+- name: "Register isolated CI workloads"
+  include_role:
+    name: k8s-install-ci-workload-broker
+    tasks_from: client
+  vars:
+    ci_runner_namespace: "gh-runner-{{ runner_set_name }}"
 
 - name: Generate arc-vm-scale-set-values.yaml from template
   template:

@@ -28,8 +28,24 @@ template:
       runAsNonRoot: true
       runAsUser: 1001
       runAsGroup: 1001
+      fsGroup: 1001
       seccompProfile:
         type: RuntimeDefault
+    initContainers:
+    - name: workload-credentials
+      image: {{ ci_broker_image | tojson }}
+      command: ["python3", "/app/client.py", "init"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests: {cpu: "100m", memory: "64Mi"}
+        limits: {cpu: "1", memory: "128Mi"}
+      volumeMounts:
+        - {name: ci-credentials, mountPath: /ci/credentials}
+        - {name: ci-broker-ca, mountPath: /etc/ci-broker, readOnly: true}
     containers:
     - name: runner
       image: {{ arc_runner_image | tojson }}
@@ -40,6 +56,8 @@ template:
         capabilities:
           drop: ["ALL"]
       env:
+        - name: KUBECONFIG
+          value: /ci/credentials/config
         - name: KERNEL_BUILDER_IMAGE
           value: {{ kernel_builder_image | tojson }}
 {% if mitmproxy_enabled %}
@@ -59,6 +77,8 @@ template:
           value: /etc/ssl/certs/mitmproxy-ca-cert.pem
 {% endif %}
       volumeMounts:
+        - {name: ci-credentials, mountPath: /ci/credentials}
+        - {name: ci-broker-ca, mountPath: /etc/ci-broker, readOnly: true}
         - name: work
           mountPath: /home/runner/_work
 {% if mitmproxy_enabled %}
@@ -75,10 +95,19 @@ template:
         limits:
           cpu: "4.0"
           memory: "8Gi"
+          ephemeral-storage: "48Gi"
         requests:
           cpu: "4.0"
           memory: "8Gi"
+          ephemeral-storage: "8Gi"
     volumes:
+    - name: ci-credentials
+      emptyDir:
+        medium: Memory
+        sizeLimit: 8Mi
+    - name: ci-broker-ca
+      configMap:
+        name: ci-workload-broker-ca
     - name: work
       emptyDir: {}
 {% if mitmproxy_enabled %}

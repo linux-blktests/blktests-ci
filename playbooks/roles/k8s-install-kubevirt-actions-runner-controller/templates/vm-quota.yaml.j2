@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Copyright (c) 2026 Western Digital Corporation or its affiliates.
+
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: ci-vms
+  namespace: "{{ runner_namespace }}-vm"
+spec:
+  hard:
+    count/virtualmachines.kubevirt.io: "{{ ci_vm_max_instances }}"
+    count/virtualmachineinstances.kubevirt.io: "{{ ci_vm_max_instances }}"
+    pods: "{{ ci_vm_max_instances * 2 }}"
+    count/configmaps: "{{ ci_vm_max_instances * 10 }}"

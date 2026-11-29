@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Copyright (c) 2026 Western Digital Corporation or its affiliates.
+
+# Run from the selected deployment checkout after stopping its runner sets.
+# Existing nodes must already have the private registry mirror configured.
+- name: "Update the CI workload infrastructure"
+  hosts: localhost
+  gather_facts: false
+  environment:
+    KUBECONFIG: "{{ kubeconfig | mandatory | expanduser }}"
+    K8S_AUTH_KUBECONFIG: "{{ kubeconfig | mandatory | expanduser }}"
+  tasks:
+    - include_vars: ../variables.yaml
+
+    - name: "Update the private registry"
+      include_role:
+        name: k8s-install-private-container-registry
+
+    - name: "Update the configured egress proxy"
+      include_role:
+        name: k8s-install-mitmproxy
+      when: corporate_ca_cert_path is defined and corporate_ca_cert_path | length > 0
+
+    - name: "Install the workload service"
+      include_role:
+        name: k8s-install-ci-workload-broker

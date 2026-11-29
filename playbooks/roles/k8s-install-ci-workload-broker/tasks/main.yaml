@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+- include_vars: ../../../../variables.yaml
+
+- name: "Create the workload service namespace"
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: ci-system
+        labels:
+          pod-security.kubernetes.io/enforce: restricted
+          pod-security.kubernetes.io/enforce-version: latest
+
+- name: "Read the workload service certificate"
+  no_log: true
+  kubernetes.core.k8s_info:
+    kind: Secret
+    name: ci-workload-broker-tls
+    namespace: ci-system
+  register: ci_broker_tls
+
+- name: "Initialize the workload service certificate"
+  when: ci_broker_tls.resources | length == 0
+  no_log: true
+  block:
+    - ansible.builtin.tempfile:
+        state: directory
+      register: ci_broker_cert_directory
+    - ansible.builtin.command:
+        argv:
+          - openssl
+          - req
+          - -newkey
+          - rsa:3072
+          - -nodes
+          - -x509
+          - -days
+          - "3650"
+          - -subj
+          - /CN=ci-workload-broker.ci-system.svc.cluster.local
+          - -addext
+          - subjectAltName=DNS:ci-workload-broker.ci-system.svc.cluster.local,DNS:ci-workload-broker.ci-system.svc
+          - -keyout
+          - "{{ ci_broker_cert_directory.path }}/tls.key"
+          - -out
+          - "{{ ci_broker_cert_directory.path }}/tls.crt"
+    - kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata: {name: ci-workload-broker-tls, namespace: ci-system}
+          type: kubernetes.io/tls
+          stringData:
+            tls.crt: "{{ lookup('file', ci_broker_cert_directory.path + '/tls.crt') }}"
+            tls.key: "{{ lookup('file', ci_broker_cert_directory.path + '/tls.key') }}"
+  always:
+    - ansible.builtin.file:
+        path: "{{ ci_broker_cert_directory.path }}"
+        state: absent
+      when: ci_broker_cert_directory.path is defined
+
+- name: "Read the initialized workload certificate"
+  no_log: true
+  kubernetes.core.k8s_info:
+    kind: Secret
+    name: ci-workload-broker-tls
+    namespace: ci-system
+  register: ci_broker_tls
+
+- name: "Read cluster addresses for the workload service policy"
+  kubernetes.core.k8s_info:
+    kind: Node
+  register: ci_broker_nodes
+
+- name: "Collect cluster API addresses"
+  ansible.builtin.set_fact:
+    ci_api_ips: "{{ ci_broker_nodes.resources | map(attribute='status.addresses') | flatten | selectattr('type', 'in', ['InternalIP', 'ExternalIP']) | map(attribute='address') | unique | list }}"
+
+- name: "Install workload admission boundaries before permissions"
+  kubernetes.core.k8s:
+    state: present
+    template: ../templates/broker-policy.yaml.j2
+
+- name: "Install workload service roles"
+  kubernetes.core.k8s:
+    state: present
+    template: ../templates/rbac.yaml.j2
+
+- name: "Build the workload service image"
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ playbook_dir }}/../ci/publish-image.py"
+      - ci-workload-broker
+      - --
+      - "{{ playbook_dir }}/../ci/workload-broker"
+  register: ci_broker_build
+
+- name: "Validate the workload service image"
+  ansible.builtin.assert:
+    that:
+      - ci_broker_build.stdout | trim is match('^sha256:[0-9a-f]{64}$')
+
+- name: "Pin the workload service image"
+  ansible.builtin.set_fact:
+    ci_broker_image: "container-registry.local:5000/ci-workload-broker@{{ ci_broker_build.stdout | trim }}"
+
+- name: "Deploy the workload service"
+  kubernetes.core.k8s:
+    state: present
+    template: ../templates/deployment.yaml.j2
+
+- name: "Wait for the workload service"
+  ansible.builtin.command:
+    argv: [kubectl, rollout, status, deployment/ci-workload-broker, -n, ci-system, "--timeout=180s"]
+  changed_when: false

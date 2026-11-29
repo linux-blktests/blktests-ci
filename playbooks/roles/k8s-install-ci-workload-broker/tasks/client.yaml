@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+- name: "Require the workload service before configuring runners"
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    name: ci-workload-broker
+    namespace: ci-system
+  register: ci_broker_deployment
+
+- ansible.builtin.assert:
+    that:
+      - ci_broker_deployment.resources | length == 1
+      - (ci_broker_deployment.resources[0].status.readyReplicas | default(0)) > 0
+    fail_msg: "Install the updated registry and workload service before updating runner sets."
+
+- ansible.builtin.set_fact:
+    ci_identity_namespace: "ci-identities-{{ (ci_runner_namespace | hash('sha256'))[:32] }}"
+    ci_broker_image: "{{ ci_broker_deployment.resources[0].spec.template.spec.containers[0].image }}"
+
+- name: "Read the public workload service certificate"
+  no_log: true
+  kubernetes.core.k8s_info:
+    kind: Secret
+    name: ci-workload-broker-tls
+    namespace: ci-system
+  register: ci_broker_tls
+
+- name: "Read shared VM configuration"
+  kubernetes.core.k8s_info:
+    kind: ConfigMap
+    namespace: "{{ ci_runner_namespace }}-vm"
+  register: ci_all_vm_configmaps
+
+- ansible.builtin.set_fact:
+    ci_vm_configmaps:
+      resources: "{{ ci_all_vm_configmaps.resources | selectattr('metadata.name', 'in', ['disable-hostdev-rom', 'prepare-nvme-devices', 'mitmproxy-ca-cert']) | list }}"
+
+- name: "Read node addresses for workload policies"
+  kubernetes.core.k8s_info:
+    kind: Node
+  register: ci_client_nodes
+
+- ansible.builtin.set_fact:
+    ci_api_ips: "{{ ci_client_nodes.resources | map(attribute='status.addresses') | flatten | selectattr('type', 'in', ['InternalIP', 'ExternalIP']) | map(attribute='address') | unique | list }}"
+
+- name: "Prepare the per-runner workload configuration"
+  ansible.builtin.set_fact:
+    ci_workload_settings:
+      identity_namespace: "{{ ci_identity_namespace }}"
+      max_session_seconds: "{{ ci_workload_max_session_seconds | int }}"
+      resources: "{{ lookup('template', role_path + '/templates/workloads.yaml.j2') | from_yaml_all | select('mapping') | list }}"
+
+- name: "Register the runner namespace with the workload service"
+  kubernetes.core.k8s:
+    state: present
+    template: ../templates/client.yaml.j2
+
+- name: "Revoke legacy shared workload bindings"
+  kubernetes.core.k8s:
+    state: absent
+    api_version: rbac.authorization.k8s.io/v1
+    kind: RoleBinding
+    name: "{{ item.name }}"
+    namespace: "{{ item.namespace }}"
+  loop:
+    - {name: kubevirt-actions-runner, namespace: "{{ ci_runner_namespace }}-vm"}
+    - {name: kernel-build, namespace: "{{ ci_runner_namespace }}-build"}
+    - {name: kubevirt-actions-runner, namespace: "{{ ci_runner_namespace }}"}
+
+- name: "Revoke legacy node visibility"
+  kubernetes.core.k8s:
+    state: absent
+    api_version: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+    name: "{{ item }}"
+  loop:
+    - "kubevirt-actions-runner-node-reader-{{ runner_set_name }}"
+    - "kubevirt-actions-runner-node-reader-gl-{{ runner_set_name }}"
+
+- name: "Remove legacy shared workload roles"
+  kubernetes.core.k8s:
+    state: absent
+    api_version: rbac.authorization.k8s.io/v1
+    kind: Role
+    name: "{{ item.name }}"
+    namespace: "{{ item.namespace }}"
+  loop:
+    - {name: kubevirt-actions-runner, namespace: "{{ ci_runner_namespace }}-vm"}
+    - {name: kernel-build, namespace: "{{ ci_runner_namespace }}-build"}
+    - {name: kubevirt-actions-runner, namespace: "{{ ci_runner_namespace }}"}
+
+- name: "Apply the runner network policy"
+  kubernetes.core.k8s:
+    state: present
+    template: "{{ playbook_dir }}/roles/k8s-install-kubevirt-actions-runner-controller/templates/ci-network-policies.yaml.j2"
+  vars:
+    netpol_namespace: "{{ ci_runner_namespace }}"
+    netpol_allow_api: true
+    netpol_allow_registry: true
+    netpol_allow_ci_cache: true
+    netpol_allow_loki: false
+    netpol_allow_broker: true
+    netpol_allow_ingress_from_kubevirt: false
+    k8s_api_ips: "{{ ci_api_ips }}"

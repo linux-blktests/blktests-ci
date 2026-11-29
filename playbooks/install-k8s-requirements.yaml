@@ -103,6 +103,10 @@
     - include_vars: ../variables.yaml
     - include_vars: ../secrets.enc
 
+    - name: "Install the CI workload service"
+      include_role:
+        name: k8s-install-ci-workload-broker
+
     - name: "Install kernel-patches-daemon"
       include_role:
         name: k8s-install-kernel-patches-daemon

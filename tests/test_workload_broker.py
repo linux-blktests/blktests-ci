@@ -570,6 +570,24 @@ class DeploymentTests(unittest.TestCase):
             }
             self.assertEqual(resolved["runner_identity_namespace"], server.identity_namespace(prefix + "-runner-test"))
 
+    def test_workload_service_is_independent_of_kpd(self):
+        plays = yaml.safe_load((ROOT / "playbooks/install-k8s-requirements.yaml").read_text())
+        broker_play = next(
+            play for play in plays
+            if any(task.get("include_role", {}).get("name") == "k8s-install-ci-workload-broker"
+                   for task in play.get("tasks", []))
+        )
+        kpd_tasks = [
+            task for play in plays for task in play.get("tasks", [])
+            if task.get("include_role", {}).get("name") == "k8s-install-kernel-patches-daemon"
+        ]
+        self.assertFalse(any(
+            task.get("include_role", {}).get("name") == "k8s-install-kernel-patches-daemon"
+            for task in broker_play.get("tasks", [])
+        ))
+        self.assertEqual(len(kpd_tasks), 1)
+        self.assertIn("install_kpd", kpd_tasks[0]["when"])
+
     def test_teardown_filters_namespaces_and_pauses_before_deleting(self):
         spec = importlib.util.spec_from_file_location("ci_redeploy_test", ROOT / "redeploy.py")
         module = importlib.util.module_from_spec(spec)

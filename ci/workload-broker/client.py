@@ -6,6 +6,7 @@
 """Runner bootstrap and kubectl exec-credential client for the workload service."""
 
 from datetime import datetime, timezone
+import http.client
 import json
 import os
 from pathlib import Path
@@ -13,13 +14,15 @@ import shutil
 import ssl
 import sys
 import tempfile
-from urllib.error import HTTPError
+import time
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 DIRECTORY = Path("/ci/credentials")
 URL = "https://ci-workload-broker.ci-system.svc.cluster.local:8443"
 CA = "/etc/ci-broker/ca.crt"
+RETRY_SECONDS = 60
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -27,7 +30,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request(endpoint, payload=None):
+def request(endpoint, payload=None, timeout=30):
     context = ssl.create_default_context(cafile=CA)
     opener = build_opener(ProxyHandler({}), HTTPSHandler(context=context), NoRedirect())
     return opener.open(Request(
@@ -36,7 +39,7 @@ def request(endpoint, payload=None):
             "Authorization": "Bearer " + (ACCOUNT / "token").read_text().strip(),
             "Content-Type": "application/json",
         },
-    ), timeout=30)
+    ), timeout=timeout)
 
 
 def write_json(path, value):
@@ -51,6 +54,24 @@ def write_json(path, value):
             temporary.unlink(missing_ok=True)
 
 
+def failure_reason(error):
+    if isinstance(error, HTTPError):
+        return f"HTTP {error.code}"
+    if isinstance(error, URLError):
+        return f"URLError: {type(error.reason).__name__}"
+    return type(error).__name__
+
+
+def retry_reason(error):
+    if isinstance(error, HTTPError):
+        return failure_reason(error) if error.code in (502, 503, 504) else None
+    if isinstance(error, URLError):
+        return failure_reason(error)
+    if isinstance(error, (ConnectionError, TimeoutError, ssl.SSLError, http.client.HTTPException)):
+        return failure_reason(error)
+    return None
+
+
 def session():
     try:
         value = json.loads((DIRECTORY / "session.json").read_text())
@@ -61,8 +82,37 @@ def session():
             return value
     except (OSError, ValueError, KeyError):
         pass
-    with request("/v1/credentials") as response:
-        content = response.read(65537)
+    deadline = time.monotonic() + RETRY_SECONDS
+    delay = 0.5
+    last_error = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if last_error is not None:
+                raise last_error
+            raise TimeoutError
+        try:
+            with request("/v1/credentials", timeout=min(30, remaining)) as response:
+                content = response.read(65537)
+            break
+        except Exception as error:
+            reason = retry_reason(error)
+            if reason is None:
+                raise
+            last_error = error
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            retry_delay = min(delay, 5)
+            if retry_delay >= remaining:
+                time.sleep(remaining)
+                raise
+            print(
+                f"CI workload service request failed ({reason}); retrying in {retry_delay:g} s",
+                file=sys.stderr,
+            )
+            time.sleep(retry_delay)
+            delay = min(delay * 2, 5)
     if len(content) > 65536:
         raise ValueError("oversized credential response")
     value = json.loads(content)
@@ -121,23 +171,23 @@ def logs(pod, destination):
 
 
 def main():
-    command = sys.argv[1]
-    if command == "init":
-        initialize()
-    elif command == "token":
-        print(json.dumps(session()["credential"]))
-    elif command in ("uid", "vm_namespace", "build_namespace"):
-        print(session()[command])
-    elif command == "logs" and len(sys.argv) == 4:
-        logs(sys.argv[2], sys.argv[3])
-    else:
-        raise ValueError("unsupported workload-client command")
+    try:
+        command = sys.argv[1]
+        if command == "init":
+            initialize()
+        elif command == "token":
+            print(json.dumps(session()["credential"]))
+        elif command in ("uid", "vm_namespace", "build_namespace"):
+            print(session()[command])
+        elif command == "logs" and len(sys.argv) == 4:
+            logs(sys.argv[2], sys.argv[3])
+        else:
+            raise ValueError("unsupported workload-client command")
+    except (OSError, ValueError, KeyError, IndexError, http.client.HTTPException) as error:
+        # Credential failures must never print token contents or response bodies.
+        print(f"CI workload service request failed ({failure_reason(error)}).", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (OSError, ValueError, KeyError, IndexError, HTTPError):
-        # Credential failures must never print token contents or response bodies.
-        print("CI workload service request failed.", file=sys.stderr)
-        sys.exit(1)
+    main()

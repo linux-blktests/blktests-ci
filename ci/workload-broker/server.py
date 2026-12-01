@@ -263,7 +263,12 @@ class Broker:
     def logs(self, identity, pod_name):
         if len(pod_name) > 253 or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", pod_name):
             raise Denied("invalid pod name")
-        pod = self.api.get("Pod", identity["vm_namespace"], pod_name)
+        try:
+            pod = self.api.get("Pod", identity["vm_namespace"], pod_name)
+        except APIError as error:
+            if error.status == 404:
+                raise Denied("pod does not belong to the workload") from error
+            raise
         if pod["metadata"].get("labels", {}).get(OWNER) != identity["uid"]:
             raise Denied("pod does not belong to the workload")
         query = '{namespace=' + json.dumps(identity["vm_namespace"]) + ',container="guest-console-log",pod=' + json.dumps(pod_name) + '}'

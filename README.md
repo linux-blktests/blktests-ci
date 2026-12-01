@@ -284,6 +284,9 @@ repository on your workstation:
 ansible-playbook -i k8s-inventory.yaml playbooks/install-k8s-requirements.yaml --ask-vault-pass --ask-become-pass
 ```
 
+Pass `-e install_kpd=false` to install everything except kpd, for example when
+the cluster's kpd GitHub App is not set up yet.
+
 Among other components, this deploys the in-cluster CI binary cache (see
 [CI binary cache](#ci-binary-cache)), which serves version-matched `kubectl`,
 `virtctl` and `logcli` to the runner jobs.

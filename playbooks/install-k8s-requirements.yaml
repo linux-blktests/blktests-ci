@@ -93,6 +93,19 @@
         hour: "3"
         job: "k3s crictl rmi --prune >> /var/log/k3s-image-cleanup.log 2>&1"
 
+- name: "Install the CI workload service"
+  hosts: localhost
+  gather_facts: no
+  environment:
+    KUBECONFIG: "{{ kubeconfig | default('~/.kube/config', true) | expanduser }}"
+    K8S_AUTH_KUBECONFIG: "{{ kubeconfig | default('~/.kube/config', true) | expanduser }}"
+  tasks:
+    - include_vars: ../variables.yaml
+
+    - name: "Install the CI workload service"
+      include_role:
+        name: k8s-install-ci-workload-broker
+
 - name: "Install kpd"
   hosts: localhost
   gather_facts: no
@@ -103,14 +116,10 @@
     - include_vars: ../variables.yaml
     - include_vars: ../secrets.enc
 
-    - name: "Install the CI workload service"
-      include_role:
-        name: k8s-install-ci-workload-broker
-
     - name: "Install kernel-patches-daemon"
       include_role:
         name: k8s-install-kernel-patches-daemon
-      when: kpd_github_app_id is defined
+      when: kpd_github_app_id is defined and (install_kpd | default(true) | bool)
 
 #TODO: Add step to config the following on local machine where docker image
 # should be pushed from:

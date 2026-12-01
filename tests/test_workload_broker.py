@@ -616,6 +616,129 @@ class DeploymentTests(unittest.TestCase):
             self.assertTrue(any(call.args[0][1:4] == ["delete", "namespace", "ci-vm-" + FIRST]
                                 for call in commands.call_args_list))
 
+    def load_redeploy(self):
+        spec = importlib.util.spec_from_file_location("ci_redeploy_test", ROOT / "redeploy.py")
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {spec.name: module}):
+            spec.loader.exec_module(module)
+        return module
+
+    def redeploy_args(self, overview_file):
+        return [
+            "--skip-ssh-check", "--skip-install-requirements", "--yes",
+            "--overview-file", str(overview_file),
+            "--kubeconfig", "/tmp/fixture-kubeconfig",
+        ]
+
+    def prepare_redeploy_main(self, module, scale_set):
+        return (
+            patch.object(module, "preflight"),
+            patch.object(module, "resolve_kubeconfig", return_value=("/tmp/fixture-kubeconfig", "cli")),
+            patch.object(module, "discover", return_value=[scale_set]),
+        )
+
+    def test_recovery_file_write_failure_stops_before_mutations(self):
+        module = self.load_redeploy()
+        scale_set = module.RunnerScaleSet(
+            kind=module.GITHUB, release="arc-vm-fixture", namespace="gh-runner-fixture",
+            name="fixture", config_url="https://github.com/example",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            overview_file = Path(directory) / "recovery.log"
+            messages = []
+            patches = self.prepare_redeploy_main(module, scale_set)
+            with patch.dict(os.environ), patches[0], patches[1], patches[2], \
+                    patch.object(module, "_log", side_effect=messages.append), \
+                    patch.object(module, "run") as commands, \
+                    patch.object(Path, "write_text", side_effect=OSError("read-only")):
+                with self.assertRaises(module.RedeployError) as raised:
+                    module.main(self.redeploy_args(overview_file))
+            commands.assert_not_called()
+            self.assertIn("could not write recovery file", str(raised.exception))
+            self.assertTrue(any("Stopped at step: write recovery file" in line for line in messages))
+            self.assertTrue(any("Steps already ran:" in line for line in messages))
+            self.assertTrue(any("Recovery file:" in line and str(overview_file) in line for line in messages))
+            self.assertTrue(any("--from-log" in line for line in messages))
+
+    def test_failed_uninstall_stops_before_later_mutations(self):
+        module = self.load_redeploy()
+        scale_set = module.RunnerScaleSet(
+            kind=module.GITHUB, release="arc-vm-fixture", namespace="gh-runner-fixture",
+            name="fixture", config_url="https://github.com/example",
+        )
+        calls = []
+        messages = []
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            if command[:2] == ["helm", "uninstall"]:
+                return subprocess.CompletedProcess(command, 1, stdout="", stderr="")
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        patches = self.prepare_redeploy_main(module, scale_set)
+        with tempfile.TemporaryDirectory() as directory:
+            overview_file = Path(directory) / "recovery.log"
+            with patch.dict(os.environ), patches[0], patches[1], patches[2], \
+                    patch.object(module, "run_capture", return_value="namespace/gh-runner-fixture"), \
+                    patch.object(module.subprocess, "run", side_effect=fake_run), \
+                    patch.object(module, "_log", side_effect=messages.append):
+                with self.assertRaises(module.RedeployError) as raised:
+                    module.main(self.redeploy_args(overview_file))
+        self.assertIn("helm uninstall arc-vm-fixture", str(raised.exception))
+        self.assertEqual([command[:2] for command in calls], [
+            ["kubectl", "label"], ["helm", "uninstall"],
+        ])
+        self.assertTrue(any("Steps already ran:" in line for line in messages))
+        self.assertTrue(any("kubectl label namespace gh-runner-fixture" in line for line in messages))
+        self.assertFalse(any(command[1:2] == ["delete"] for command in calls))
+
+    def test_redeploy_failure_does_not_skip_later_scale_sets(self):
+        module = self.load_redeploy()
+        scale_sets = [
+            module.RunnerScaleSet(
+                kind=module.GITHUB, release=f"arc-vm-{name}", namespace=f"gh-runner-{name}",
+                name=name, config_url=f"https://github.com/{name}",
+            )
+            for name in ("first", "second")
+        ]
+        recreated = []
+        messages = []
+
+        def fake_recreate(scale_set, **kwargs):
+            recreated.append(scale_set.name)
+            if scale_set.name == "first":
+                raise module.RedeployError("fixture recreate failure")
+
+        with tempfile.TemporaryDirectory() as directory:
+            overview_file = Path(directory) / "recovery.log"
+            with patch.dict(os.environ), \
+                    patch.object(module, "preflight"), \
+                    patch.object(module, "resolve_kubeconfig",
+                                 return_value=("/tmp/fixture-kubeconfig", "cli")), \
+                    patch.object(module, "discover", return_value=scale_sets), \
+                    patch.object(module, "terminate"), \
+                    patch.object(module, "wait_for_teardown"), \
+                    patch.object(module, "recreate", side_effect=fake_recreate), \
+                    patch.object(module, "repair_listener", return_value=None), \
+                    patch.object(module, "_log", side_effect=messages.append):
+                result = module.main(self.redeploy_args(overview_file))
+
+        self.assertEqual(result, 1)
+        self.assertEqual(recreated, ["first", "second"])
+        self.assertTrue(any("github:first: fixture recreate failure" in line for line in messages))
+        self.assertTrue(any("Steps already ran:" in line for line in messages))
+        self.assertTrue(any("Recovery file:" in line and str(overview_file) in line for line in messages))
+        self.assertTrue(any("--from-log" in line for line in messages))
+
+    def test_not_found_mutation_is_tolerated(self):
+        module = self.load_redeploy()
+        command = ["helm", "uninstall", "fixture", "-n", "gh-runner-fixture"]
+        proc = subprocess.CompletedProcess(
+            command, 1, stdout="", stderr="Error: release not found",
+        )
+        with patch.object(module.subprocess, "run", return_value=proc), patch.object(module, "_log"):
+            self.assertEqual(module.run(command, allow_not_found=True), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

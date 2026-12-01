@@ -132,6 +132,8 @@ FORCE_GRACE_SECONDS = 60
 # How long ARC gets to settle on a consistent listener after a scale set is
 # recreated. Only covers a few reconciles, not a drain, so it stays short.
 LISTENER_TIMEOUT = 180
+COMPLETED_STEPS: list[str] = []
+CURRENT_STEP = ""
 
 
 class RedeployError(Exception):
@@ -163,25 +165,53 @@ def _log(msg: str) -> None:
     print(msg, flush=True)
 
 
-def run(cmd: list[str], *, dry_run: bool = False, check: bool = True) -> int:
+def run(cmd: list[str], *, dry_run: bool = False, allow_not_found: bool = False) -> int:
     """Run a command, streaming its output. Returns the exit code."""
     printable = " ".join(cmd)
     if dry_run:
         _log(f"    [dry-run] {printable}")
         return 0
+    global CURRENT_STEP
+    CURRENT_STEP = printable
     _log(f"    $ {printable}")
-    proc = subprocess.run(cmd)
+    try:
+        if allow_not_found:
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+        else:
+            proc = subprocess.run(cmd)
+    except OSError as exc:
+        raise RedeployError(f"could not run step {printable}: {exc}") from exc
     if proc.returncode != 0:
-        if check:
-            raise RedeployError(f"command failed ({proc.returncode}): {printable}")
-        # Best-effort step: surface the failure so a partial cleanup is visible.
-        _log(f"    WARNING: command exited {proc.returncode} (continuing): {printable}")
-    return proc.returncode
+        output = "\n".join(
+            value.strip() for value in (getattr(proc, "stdout", ""), getattr(proc, "stderr", ""))
+            if value and value.strip()
+        )
+        if allow_not_found and re.search(r"\bnot found\b", output, re.IGNORECASE):
+            _log("    already absent (not found)")
+            COMPLETED_STEPS.append(printable)
+            return 0
+        if allow_not_found and proc.stdout:
+            print(proc.stdout, end="", flush=True)
+        if allow_not_found and proc.stderr:
+            print(proc.stderr, end="", file=sys.stderr, flush=True)
+        detail = f"\n{output}" if output else ""
+        raise RedeployError(f"command failed ({proc.returncode}): {printable}{detail}")
+    if allow_not_found and proc.stdout:
+        print(proc.stdout, end="", flush=True)
+    if allow_not_found and proc.stderr:
+        print(proc.stderr, end="", file=sys.stderr, flush=True)
+    COMPLETED_STEPS.append(printable)
+    return 0
 
 
 def run_capture(cmd: list[str]) -> str:
     """Run a command and return its stdout (used for read-only discovery)."""
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    global CURRENT_STEP
+    CURRENT_STEP = " ".join(cmd)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as exc:
+        raise RedeployError(f"could not run command {' '.join(cmd)}: {exc}") from exc
     if proc.returncode != 0:
         raise RedeployError(
             f"command failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stderr.strip()}"
@@ -208,11 +238,14 @@ def kubectl_items(resource: str, namespace: str) -> list[dict]:
     callers poll a teardown to decide when it is safe to redeploy, and must not
     mistake "could not tell" for "already gone".
     """
-    proc = subprocess.run(
-        ["kubectl", "get", resource, "-n", namespace, "-o", "json",
-         "--ignore-not-found=true", "--request-timeout=30s"],
-        capture_output=True, text=True,
-    )
+    cmd = ["kubectl", "get", resource, "-n", namespace, "-o", "json",
+           "--ignore-not-found=true", "--request-timeout=30s"]
+    global CURRENT_STEP
+    CURRENT_STEP = " ".join(cmd)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as exc:
+        raise ClusterReadError(f"could not list {resource} in {namespace}: {exc}") from exc
     if proc.returncode != 0:
         if "doesn't have a resource type" in proc.stderr:
             return []
@@ -472,19 +505,21 @@ def terminate(scale_set: RunnerScaleSet, *, dry_run: bool) -> None:
     ]).strip()
     if present:
         run(["kubectl", "label", "namespace", scale_set.namespace,
-             "ci.blktests.io/accept-workloads=false", "--overwrite"], dry_run=dry_run)
+             "ci.blktests.io/accept-workloads=false", "--overwrite"],
+            dry_run=dry_run, allow_not_found=True)
     run(["helm", "uninstall", scale_set.release, "-n", scale_set.namespace],
-        dry_run=dry_run, check=False)
+        dry_run=dry_run, allow_not_found=True)
     for namespace in (scale_set.namespace, f"{scale_set.namespace}-vm"):
         for resource in ("vm", "vmi"):
             run(["kubectl", "delete", resource, "--all", "-n", namespace,
                  "--ignore-not-found=true", "--timeout=180s"],
-                dry_run=dry_run, check=False)
+                dry_run=dry_run, allow_not_found=True)
     run(["kubectl", "delete", "jobs", "--all", "-n", f"{scale_set.namespace}-build",
-         "--ignore-not-found=true", "--timeout=180s"], dry_run=dry_run, check=False)
+         "--ignore-not-found=true", "--timeout=180s"], dry_run=dry_run, allow_not_found=True)
     for namespace in workload_namespaces(scale_set):
         run(["kubectl", "delete", "namespace", namespace,
-             "--ignore-not-found=true", "--timeout=180s"], dry_run=dry_run)
+             "--ignore-not-found=true", "--timeout=180s"],
+            dry_run=dry_run, allow_not_found=True)
     if not dry_run:
         deadline = time.monotonic() + 180
         while workload_namespaces(scale_set):
@@ -525,9 +560,9 @@ def force_teardown(pending: list[tuple[str, str, str]]) -> None:
     order = {resource: i for i, resource in enumerate(ARC_TEARDOWN_RESOURCES)}
     for resource, namespace, name in sorted(pending, key=lambda p: order.get(p[0], len(order))):
         run(["kubectl", "delete", resource, name, "-n", namespace,
-             "--ignore-not-found=true", "--wait=false"], check=False)
+             "--ignore-not-found=true", "--wait=false"], allow_not_found=True)
         run(["kubectl", "patch", resource, name, "-n", namespace, "--type=merge",
-             "-p", '{"metadata":{"finalizers":null}}'], check=False)
+             "-p", '{"metadata":{"finalizers":null}}'], allow_not_found=True)
 
 
 def drain(watched: list[RunnerScaleSet], timeout: int) -> list[tuple[str, str, str]]:
@@ -665,7 +700,7 @@ def repair_listener(scale_set: RunnerScaleSet, *, dry_run: bool) -> str | None:
                  f"which does not exist; deleting it so ARC rebuilds it")
             run(["kubectl", "delete", "autoscalinglistener", listener["metadata"]["name"],
                  "-n", ARC_NAMESPACE, "--ignore-not-found=true", "--wait=false"],
-                check=False)
+                allow_not_found=True)
         if time.monotonic() >= deadline:
             return (f"ARC listener did not settle on a live EphemeralRunnerSet within "
                     f"{LISTENER_TIMEOUT}s; the scale set will stay Offline on GitHub")
@@ -835,8 +870,32 @@ def emit_overview(scale_sets: list[RunnerScaleSet], overview_file: Path, *,
         overview_file.write_text(overview + "\n")
         _log(f"Wrote scale set overview to {overview_file}")
     except OSError as exc:
-        _log(f"WARNING: could not write overview to {overview_file}: {exc}")
+        raise RedeployError(f"could not write recovery file {overview_file}: {exc}") from exc
     _log("")
+
+
+def report_stop(step: str, overview_file: Path, *, recovery_written: bool,
+                error: RedeployError) -> None:
+    _log(f"Stopped at step: {step}")
+    _log("Steps already ran:")
+    if COMPLETED_STEPS:
+        for completed in COMPLETED_STEPS:
+            _log(f"  - {completed}")
+    else:
+        _log("  (none)")
+    recovery_note = ""
+    if not recovery_written:
+        recovery_note = (
+            " (existing file was not overwritten)"
+            if "already exists" in str(error)
+            else " (recovery file write failed)"
+        )
+    _log(f"Recovery file: {overview_file}{recovery_note}")
+    _log(
+        "Resume or restore with: "
+        f"python3 redeploy.py --from-log {shlex.quote(str(overview_file))}"
+    )
+    _log(f"Error: {error}")
 
 
 # --------------------------------------------------------------------------- #
@@ -960,6 +1019,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global COMPLETED_STEPS, CURRENT_STEP
+    COMPLETED_STEPS = []
+    CURRENT_STEP = ""
     args = parse_args(argv)
     kinds = [k.strip() for k in args.kinds.split(",") if k.strip()]
     unknown = [k for k in kinds if k not in KIND_META]
@@ -1044,8 +1106,13 @@ def main(argv: list[str] | None = None) -> int:
     # Persist a fresh (timestamped, never-overwritten) manifest before touching
     # anything, so a hard failure still leaves a record of what to redeploy.
     overview_file = args.overview_file or default_overview_file()
-    emit_overview(scale_sets, overview_file, dry_run=args.dry_run, reloaded_from=reload_from,
-                  kubeconfig=kubeconfig, kubeconfig_is_override=kubeconfig_is_override)
+    try:
+        emit_overview(scale_sets, overview_file, dry_run=args.dry_run, reloaded_from=reload_from,
+                      kubeconfig=kubeconfig, kubeconfig_is_override=kubeconfig_is_override)
+    except RedeployError as exc:
+        report_stop(f"write recovery file {overview_file}", overview_file,
+                    recovery_written=False, error=exc)
+        raise
 
     print_plan(scale_sets, skip_install=args.skip_install_requirements, reload_from=reload_from)
 
@@ -1089,41 +1156,57 @@ def main(argv: list[str] | None = None) -> int:
         else:
             become_pw = getpass.getpass("Sudo (become) password for cluster nodes [empty if passwordless]: ") or None
 
-    if reload_from is None:
+    try:
+        if reload_from is None:
+            _log("")
+            _log("Step: terminating active runs and freezing new job acceptance")
+            for s in scale_sets:
+                CURRENT_STEP = f"terminate {s.label}"
+                terminate(s, dry_run=False)
+            # Every scale set is uninstalled first so they all drain in parallel;
+            # waiting inside the loop above would serialize the job drains.
+            CURRENT_STEP = "wait for ARC teardown"
+            wait_for_teardown(scale_sets, timeout=args.drain_timeout, dry_run=False)
+
+        if not args.skip_install_requirements:
+            _log("")
+            _log("Step: install-k8s-requirements.yaml")
+            CURRENT_STEP = "install-k8s-requirements.yaml"
+            install_requirements(vault_pw, become_pw, dry_run=False, kubeconfig=kubeconfig_override)
+
         _log("")
-        _log("Step: terminating active runs and freezing new job acceptance")
+        _log("Step: redeploying runner scale sets")
+        failures: list[tuple[str, str]] = []
         for s in scale_sets:
-            terminate(s, dry_run=False)
-        # Every scale set is uninstalled first so they all drain in parallel;
-        # waiting inside the loop above would serialize the job drains.
-        wait_for_teardown(scale_sets, timeout=args.drain_timeout, dry_run=False)
+            CURRENT_STEP = f"redeploy {s.label}"
+            try:
+                recreate(s, dry_run=False, kubeconfig=kubeconfig_override)
+                CURRENT_STEP = f"verify listener for {s.label}"
+                problem = repair_listener(s, dry_run=False)
+                if problem:
+                    raise RedeployError(problem)
+            except RedeployError as exc:
+                failures.append((s.label, str(exc)))
 
-    if not args.skip_install_requirements:
-        _log("")
-        _log("Step: install-k8s-requirements.yaml")
-        install_requirements(vault_pw, become_pw, dry_run=False, kubeconfig=kubeconfig_override)
+        if failures:
+            _log("Redeploy finished with errors:")
+            for label, reason in failures:
+                _log(f"  - {label}: {reason}")
+            report_stop(
+                "redeploying runner scale sets", overview_file,
+                recovery_written=True,
+                error=RedeployError("one or more runner scale sets failed"),
+            )
+            return 1
+    except (RedeployError, OSError) as exc:
+        error = exc if isinstance(exc, RedeployError) else RedeployError(str(exc))
+        report_stop(CURRENT_STEP or "redeploy", overview_file,
+                    recovery_written=True, error=error)
+        if error is not exc:
+            raise error from exc
+        raise
 
     _log("")
-    _log("Step: redeploying runner scale sets")
-    failures: list[str] = []
-    for s in scale_sets:
-        try:
-            recreate(s, dry_run=False, kubeconfig=kubeconfig_override)
-        except RedeployError as exc:
-            failures.append(f"{s.label}: {exc}")
-            _log(f"  ERROR redeploying {s.label}: {exc}")
-            continue
-        problem = repair_listener(s, dry_run=False)
-        if problem:
-            failures.append(f"{s.label}: {problem}")
-            _log(f"  ERROR {s.label}: {problem}")
-
-    _log("")
-    if failures:
-        _log("Redeploy finished with errors:")
-        for line in failures:
-            _log(f"  - {line}")
-        return 1
     _log("Redeploy complete.")
     return 0
 

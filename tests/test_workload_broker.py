@@ -5,6 +5,7 @@
 
 import copy
 import base64
+from contextlib import redirect_stderr
 from datetime import datetime, timezone
 import importlib.util
 import hashlib
@@ -23,7 +24,7 @@ import tomllib
 import types
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
@@ -356,6 +357,16 @@ class ClientAndTransportTests(unittest.TestCase):
         configured.start()
         self.addCleanup(configured.stop)
 
+    def test_logs_reject_missing_pod_with_forbidden(self):
+        request = Request(
+            self.url + "/v1/logs",
+            json.dumps({"pod": "missing"}).encode(),
+            headers={"Authorization": "Bearer " + FIRST, "Content-Type": "application/json"},
+        )
+        with self.assertRaises(HTTPError) as error:
+            self.opener.open(request, timeout=3)
+        self.assertEqual(error.exception.code, 403)
+
     def test_bootstrap_and_exec_credentials_use_scoped_token(self):
         with patch.dict(os.environ, KUBERNETES_SERVICE_HOST="10.43.0.1"):
             client.initialize()
@@ -368,6 +379,65 @@ class ClientAndTransportTests(unittest.TestCase):
         count = len(self.api.calls)
         client.session()
         self.assertEqual(len(self.api.calls), count)
+
+    def test_client_retries_connection_refused_then_succeeds(self):
+        client.DIRECTORY.mkdir()
+        value = {
+            "uid": FIRST,
+            "vm_namespace": "ci-vm-" + FIRST,
+            "build_namespace": "ci-build-" + FIRST,
+            "credential": {"status": {
+                "token": "fixture-secret-token",
+                "expirationTimestamp": "2026-12-01T12:00:00Z",
+            }},
+        }
+        body = json.dumps(value).encode()
+        refused = URLError(ConnectionRefusedError("fixture-secret-token"))
+        stderr = io.StringIO()
+        with (
+            patch.object(client, "request", side_effect=[refused, refused, io.BytesIO(body)]) as requested,
+            patch.object(client.time, "sleep") as sleep,
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(client.session(), value)
+        self.assertEqual(requested.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5, 1])
+        self.assertEqual(stderr.getvalue().splitlines(), [
+            "CI workload service request failed (URLError: ConnectionRefusedError); retrying in 0.5 s",
+            "CI workload service request failed (URLError: ConnectionRefusedError); retrying in 1 s",
+        ])
+        self.assertNotIn("fixture-secret-token", stderr.getvalue())
+
+    def test_client_does_not_retry_http_forbidden(self):
+        error = HTTPError(self.url + "/v1/credentials", 403, "Forbidden", {}, io.BytesIO(b"secret"))
+        stderr = io.StringIO()
+        with patch.object(client, "request", side_effect=error) as requested:
+            with redirect_stderr(stderr), self.assertRaises(HTTPError):
+                client.session()
+        self.assertEqual(requested.call_count, 1)
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_client_retries_http_503_until_deadline(self):
+        client.DIRECTORY.mkdir()
+        error = HTTPError(self.url + "/v1/credentials", 503, "Unavailable", {}, io.BytesIO(b"secret"))
+        now = [0.0]
+        clock = type("Clock", (), {
+            "monotonic": staticmethod(lambda: now[0]),
+            "sleep": staticmethod(lambda seconds: now.__setitem__(0, now[0] + seconds)),
+        })()
+        stderr = io.StringIO()
+        with (
+            patch.object(client, "request", side_effect=error),
+            patch.object(client, "time", clock),
+            patch.object(sys, "argv", ["client.py", "uid"]),
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as exit_error,
+        ):
+            client.main()
+        self.assertEqual(exit_error.exception.code, 1)
+        self.assertEqual(now[0], client.RETRY_SECONDS)
+        self.assertIn("CI workload service request failed (HTTP 503).", stderr.getvalue())
+        self.assertNotIn("secret", stderr.getvalue())
 
     def test_client_cannot_select_another_workload(self):
         request = Request(

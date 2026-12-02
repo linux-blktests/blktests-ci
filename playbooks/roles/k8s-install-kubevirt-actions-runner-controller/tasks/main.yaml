@@ -190,6 +190,19 @@
       data: "{{ mitmproxy_ca_configmap.resources[0].data }}"
   when: mitmproxy_enabled
 
+# The workload service copies this ConfigMap into each job's VM and build namespaces.
+- name: "Copy mitmproxy CA cert ConfigMap to VM namespace"
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: mitmproxy-ca-cert
+        namespace: gh-runner-{{ runner_set_name }}-vm
+      data: "{{ mitmproxy_ca_configmap.resources[0].data }}"
+  when: mitmproxy_enabled
+
 - name: "Copy mitmproxy CA cert ConfigMap to arc-systems namespace"
   kubernetes.core.k8s:
     state: present

@@ -570,6 +570,37 @@ class DeploymentTests(unittest.TestCase):
             }
             self.assertEqual(resolved["runner_identity_namespace"], server.identity_namespace(prefix + "-runner-test"))
 
+    def test_proxy_ca_reaches_the_shared_vm_namespace_before_registration(self):
+        for prefix, role in (
+            ("gh", "k8s-install-kubevirt-actions-runner-controller"),
+            ("gl", "k8s-install-gitlab-runner"),
+        ):
+            with self.subTest(role=role):
+                tasks = yaml.safe_load((ROOT / "playbooks/roles" / role / "tasks/main.yaml").read_text())
+                registration = next(
+                    index for index, task in enumerate(tasks)
+                    if task.get("include_role", {}).get("tasks_from") == "client"
+                )
+                copies = [
+                    index for index, task in enumerate(tasks)
+                    if task.get("kubernetes.core.k8s", {}).get("definition", {}).get("metadata") == {
+                        "name": "mitmproxy-ca-cert",
+                        "namespace": prefix + "-runner-{{ runner_set_name }}-vm",
+                    }
+                ]
+                self.assertEqual(len(copies), 1)
+                self.assertLess(copies[0], registration)
+                self.assertEqual(tasks[copies[0]]["when"], "mitmproxy_enabled")
+
+    def test_workloads_give_both_job_namespaces_the_proxy_ca(self):
+        ca = {"metadata": {"name": "mitmproxy-ca-cert"},
+              "data": {"ca-certificates.crt": "bundle", "mitmproxy-ca-cert.pem": "ca"}}
+        resources = render("workloads.yaml.j2", mitmproxy_enabled=True, ci_vm_configmaps={"resources": [ca]})
+        copies = {item["metadata"]["namespace"]: item["data"] for item in resources
+                  if item["kind"] == "ConfigMap" and item["metadata"]["name"] == "mitmproxy-ca-cert"}
+        self.assertEqual(set(copies), {"$VM_NAMESPACE", "$BUILD_NAMESPACE"})
+        self.assertIn("ca-certificates.crt", copies["$BUILD_NAMESPACE"])
+
     def test_workload_service_is_independent_of_kpd(self):
         plays = yaml.safe_load((ROOT / "playbooks/install-k8s-requirements.yaml").read_text())
         broker_play = next(

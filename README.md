@@ -996,6 +996,8 @@ GitHub and GitLab job pods obtain credentials from
 `ci-workload-broker.ci-system.svc.cluster.local`. Their init container writes
 `/ci/credentials/config` and the kubectl credential helper. Workflow steps use
 that kubeconfig. The actions resolve their namespaces from the same session.
+[The workload service sketch](./doc/ci-workload-broker.md) shows how the
+service, the runner pods and these namespaces fit together.
 
 Each runner pod has a separate workload identity and two namespaces:
 

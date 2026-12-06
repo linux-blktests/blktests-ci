@@ -955,6 +955,9 @@ such as `linus-master`. The nightly CronJob records their digests in ConfigMap
 `kernel-image-digests` in `gh-runner-kernel-builder`, and only that CronJob may
 change it. `kernel_tag_overwrite` cannot be `linus-master`.
 
+Set `upload_artifacts: "false"` on `kubevirt-action` to skip test-artifact,
+dmesg-log and kernel-artifact uploads, which are enabled by default.
+
 ```yaml
 - name: Build kernel
   id: kernel

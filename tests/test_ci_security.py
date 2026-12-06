@@ -204,6 +204,17 @@ class ActionInputsTests(unittest.TestCase):
             self.assertEqual(captured.read_text(), value)
             self.assertFalse(marker.exists())
 
+    def test_artifact_uploads_can_be_disabled(self):
+        action = yaml.safe_load((ROOT / ".github/actions/kubevirt-action/action.yaml").read_text())
+        self.assertEqual(action["inputs"]["upload_artifacts"]["default"], "true")
+        for step in action["runs"]["steps"]:
+            if (
+                step.get("uses", "").startswith("actions/upload-artifact@")
+                or step.get("id") in {"extract_artifact", "extract_dmesg", "unpack"}
+            ):
+                with self.subTest(step=step.get("name", step.get("id"))):
+                    self.assertIn("inputs.upload_artifacts != 'false'", step.get("if", ""))
+
 
 def load_module(name, relative):
     spec = importlib.util.spec_from_file_location(name, ROOT / relative)

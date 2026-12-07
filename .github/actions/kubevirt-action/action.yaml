@@ -22,6 +22,10 @@ inputs:
   vm_artifact_upload_dir:
     description: "VM directory of artifacts to upload"
     required: false
+  upload_artifacts:
+    description: "Upload the test artifacts, dmesg logs and kernel artifacts. Set to false to skip every upload, for example in repositories without artifact storage."
+    required: false
+    default: "true"
   host_devices:
     description: "Comma-separated list of host device short names to attach to the VM (e.g. nvme-wdc-zn540,nvme-wdc-zn540,nvme-wdc-sn640). Duplicates request multiple devices of the same type."
     required: false
@@ -88,28 +92,28 @@ runs:
       env:
         GITHUB_ACTION_PATH: "${{ github.action_path }}"
         INPUT_VM_ARTIFACT_UPLOAD_DIR: "${{ inputs.vm_artifact_upload_dir }}"
-      if: ${{ always() && inputs.vm_artifact_upload_dir != '' }}
+      if: ${{ always() && inputs.vm_artifact_upload_dir != '' && inputs.upload_artifacts != 'false' }}
     - name: Upload artifacts
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 #v7.0.2
       with:
         name: artifact-${{ env.TS }}
         path: |
           ./artifacts
-      if: ${{ always() && steps.extract_artifact.outcome == 'success' }}
+      if: ${{ always() && steps.extract_artifact.outcome == 'success' && inputs.upload_artifacts != 'false' }}
     - name: Extract dmesg logs from VM
       id: extract_dmesg
       run: ${GITHUB_ACTION_PATH}/entrypoint.sh extract_dmesg_logs
       shell: bash
       env:
         GITHUB_ACTION_PATH: "${{ github.action_path }}"
-      if: ${{ always() }}
+      if: ${{ always() && inputs.upload_artifacts != 'false' }}
     - name: Upload dmesg logs
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 #v7.0.2
       with:
         name: "dmesg-logs-${{ env.TS }}"
         path: |
           ./dmesg-logs
-      if: ${{ always() && steps.extract_dmesg.outcome == 'success' }}
+      if: ${{ always() && steps.extract_dmesg.outcome == 'success' && inputs.upload_artifacts != 'false' }}
     - name: Unpack kernel artifacts from VM to runner pod
       id: unpack
       continue-on-error: true
@@ -119,14 +123,14 @@ runs:
         GITHUB_ACTION_PATH: "${{ github.action_path }}"
         INPUT_KERNEL_VERSION: "${{ inputs.kernel_version }}"
         INPUT_KERNEL_IMAGE_DIGEST: "${{ inputs.kernel_image_digest }}"
-      if: ${{ always() }}
+      if: ${{ always() && inputs.upload_artifacts != 'false' }}
     - name: Upload kernel artifacts
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 #v7.0.2
       with:
         name: "kernel-artifact-${{ inputs.kernel_version }}-${{ env.TS }}"
         path: |
           ~/kernel-artifacts
-      if: ${{ always() && steps.unpack.outcome == 'success' }}
+      if: ${{ always() && steps.unpack.outcome == 'success' && inputs.upload_artifacts != 'false' }}
     - name: VM cleanup
       shell: bash
       run: ${GITHUB_ACTION_PATH}/entrypoint.sh cleanup_vm

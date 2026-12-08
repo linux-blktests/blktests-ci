@@ -392,13 +392,11 @@ function extract_test_artifacts_for_upload() {
 }
 
 function extract_kernel_artifacts() {
-  # We allow this step to fail, as we don't want to upload the kernel
-  # artifacts multiple times in the same job.
-  # Nothing to extract when the VM booted its default kernel (no kernel_version
-  # supplied); exit non-zero to skip the artifact upload, like the dedup case.
+  # The kernel artifacts are uploaded once per job: only the step that
+  # extracts them sets the "extracted" output.
   if [ -z "${INPUT_KERNEL_VERSION:-}" ]; then
     echo "No kernel_version supplied; skipping kernel artifact extraction."
-    exit 1
+    return 0
   fi
   export kernel_version="${INPUT_KERNEL_VERSION}"
   export kernel_image_digest="${INPUT_KERNEL_IMAGE_DIGEST:-}"
@@ -407,7 +405,7 @@ function extract_kernel_artifacts() {
   if [[ -d "$dir" ]]; then
     if [[ -f "$dir/boot/vmlinux-${kernel_version}" ]]; then
       echo "Kernel artifacts already extracted. Skipping..."
-      exit 1
+      return 0
     fi
   else
     mkdir -p -- "$dir"
@@ -418,6 +416,10 @@ function extract_kernel_artifacts() {
     linux-kernel-containerdisk \
     "$kernel_image_digest" \
     "$dir" boot
+
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    echo "extracted=true" >> "$GITHUB_OUTPUT"
+  fi
 }
 
 function extract_dmesg_logs() {

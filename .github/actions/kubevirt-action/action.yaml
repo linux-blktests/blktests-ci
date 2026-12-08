@@ -126,7 +126,7 @@ runs:
         name: "kernel-artifact-${{ inputs.kernel_version }}-${{ env.TS }}"
         path: |
           ~/kernel-artifacts
-      if: ${{ always() && steps.unpack.outcome == 'success' }}
+      if: ${{ always() && steps.unpack.outputs.extracted == 'true' }}
     - name: VM cleanup
       shell: bash
       run: ${GITHUB_ACTION_PATH}/entrypoint.sh cleanup_vm

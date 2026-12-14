@@ -21,10 +21,21 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import yaml
+from jinja2 import Environment, StrictUndefined
 
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / ".github/actions/kubevirt-action/registry.sh"
+
+
+def render_registry_gateway(overrides=None):
+    variables = yaml.safe_load((ROOT / "variables.yaml").read_text())
+    variables.update(overrides or {})
+    template_path = ROOT / "playbooks/roles/k8s-install-private-container-registry/templates/registry-gateway.conf.j2"
+    template = Environment(undefined=StrictUndefined, trim_blocks=True).from_string(
+        template_path.read_text(),
+    )
+    return template.render(**variables).strip()
 
 
 class ImageExtractionTests(unittest.TestCase):
@@ -474,9 +485,7 @@ class RegistryGatewayTests(unittest.TestCase):
         )
         cls.addClassCleanup(cls.docker, "rm", "-f", cls.registry)
         gateway = cls.directory / "nginx.conf"
-        gateway.write_bytes(
-            (ROOT / "playbooks/roles/k8s-install-private-container-registry/templates/registry-gateway.conf").read_bytes(),
-        )
+        gateway.write_text(render_registry_gateway())
         gateway.chmod(0o644)
         image = yaml.safe_load((ROOT / "variables.yaml").read_text())["private_registry_gateway_image"]
         cls.gateway = cls.docker(

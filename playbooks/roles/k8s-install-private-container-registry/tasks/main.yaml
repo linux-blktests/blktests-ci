@@ -14,6 +14,33 @@
       private_container_registry_retention_days in variables.yaml must be a
       whole number of days, at least 1.
 
+- name: "Check registry push repositories"
+  assert:
+    that:
+      - private_registry_push_repositories is defined
+      - private_registry_push_repositories | type_debug == 'list'
+      - "'linux-kernel-containerdisk' in private_registry_push_repositories"
+    fail_msg: >-
+      private_registry_push_repositories must be a list defined in variables.yaml
+      and include linux-kernel-containerdisk.
+
+- name: "Check registry push repository entries"
+  assert:
+    that:
+      - item is string
+      - item | length <= 255
+      - item is match('^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$')
+      - "'\\n' not in item"
+    fail_msg: >-
+      Registry push repository '{{ item }}' is invalid. Entries must be strings
+      of at most 255 characters, match the repository name pattern, and contain
+      no newline.
+  loop: "{{ private_registry_push_repositories }}"
+
+- name: "Render registry gateway configuration"
+  set_fact:
+    registry_gateway_conf: "{{ lookup('template', role_path + '/templates/registry-gateway.conf.j2') | trim }}"
+
 - name: "Create docker-registry namespace"
   kubernetes.core.k8s:
     state: present
@@ -66,7 +93,7 @@
         name: registry-gateway
         namespace: docker-registry
       data:
-        nginx.conf: "{{ lookup('file', role_path + '/templates/registry-gateway.conf') }}"
+        nginx.conf: "{{ registry_gateway_conf }}"
 
 - name: "Create PersistentVolumeClaim for container registry"
   kubernetes.core.k8s:
@@ -106,7 +133,7 @@
             labels:
               app: registry
             annotations:
-              checksum/gateway: "{{ lookup('file', role_path + '/templates/registry-gateway.conf') | hash('sha256') }}"
+              checksum/gateway: "{{ registry_gateway_conf | hash('sha256') }}"
           spec:
             containers:
             - name: registry

@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -27,6 +28,334 @@ from jinja2 import Environment, StrictUndefined
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / ".github/actions/kubevirt-action/registry.sh"
+ENTRYPOINT = ROOT / ".github/actions/kubevirt-action/entrypoint.sh"
+
+
+class KubevirtEntrypointTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="ci-kubevirt-entrypoint-")
+        self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name)
+        self.bin_directory = self.directory / "bin"
+        self.bin_directory.mkdir()
+        self.log_path = self.directory / "stub-calls.jsonl"
+        self.log_path.touch()
+        self.configmap_path = self.directory / "created-configmap.json"
+        stub = r'''import json
+import os
+from pathlib import Path
+import sys
+
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+with open(os.environ["STUB_LOG"], "a") as log:
+    json.dump(sys.argv, log)
+    log.write("\n")
+
+if tool == "python3":
+    if len(args) < 2 or args[0] != "/ci/credentials/client.py":
+        sys.exit(99)
+    operation = args[1]
+    if operation == "vm_namespace" and len(args) == 2:
+        print("ci-vm-test")
+    elif operation == "uid" and len(args) == 2:
+        print("0f0e0d0c-0b0a-4908-8706-050403020100")
+    elif operation == "logs" and len(args) == 4:
+        Path(args[3]).write_text("console fixture\n")
+    else:
+        sys.exit(99)
+elif tool == "kubectl":
+    if args[:3] == ["get", "configmap", "kernel-image-digests"]:
+        print(json.dumps({"data": {}}))
+    elif args[:2] == ["get", "vmi"]:
+        print("0f0e0d0c-0b0a-4908-8706-050403020100")
+    elif args[:2] == ["get", "pods"]:
+        print("virt-launcher-test-abcde")
+    elif args[:2] == ["create", "configmap"] and "--dry-run=client" in args:
+        print(json.dumps({"apiVersion": "v1", "kind": "ConfigMap",
+                          "metadata": {"name": "fixture", "labels": {}}}))
+    elif args[:1] == ["create"] and "-f" in args and args[-1] == "-":
+        Path(os.environ["STUB_CONFIGMAP"]).write_text(sys.stdin.read())
+    elif (args[:1] == ["create"] and "vm.yml" in args
+          and os.environ.get("STUB_FAIL_VM_CREATE") == "1"):
+        sys.exit(1)
+    elif args and args[0] in ("create", "wait", "describe", "delete"):
+        pass
+    else:
+        sys.exit(99)
+elif tool == "virtctl":
+    if args[:1] == ["ssh"]:
+        command = next((arg.removeprefix("--command=") for arg in args
+                        if arg.startswith("--command=")), "")
+        if "/vm-ready" in command:
+            sys.exit(0)
+        sys.exit(int(os.environ.get("STUB_VIRTCTL_EXIT", "0")))
+    elif args[:1] == ["scp"]:
+        pass
+    else:
+        sys.exit(99)
+elif tool == "j2":
+    Path(args[args.index("-o") + 1]).write_text("fixture\n")
+elif tool == "ssh-keygen":
+    Path("./identity").write_text("fixture private key\n")
+    Path("./identity.pub").write_text("ssh-rsa fixture\n")
+else:
+    sys.exit(99)
+'''
+        for name in ("python3", "kubectl", "virtctl", "j2", "ssh-keygen"):
+            path = self.bin_directory / name
+            path.write_text(f"#!{sys.executable}\n{stub}")
+            path.chmod(0o755)
+
+        self.environment = os.environ.copy()
+        self.environment.update({
+            "CI_BIN_DIR": str(self.bin_directory),
+            "STUB_LOG": str(self.log_path),
+            "STUB_CONFIGMAP": str(self.configmap_path),
+            "GITHUB_REPOSITORY": "linux-blktests/example",
+            "GITHUB_JOB": "test",
+            "GITHUB_RUN_ID": "42",
+            "RUNNER_NAME": "runner-1",
+            "HOME": str(self.directory),
+            "INPUT_RUN_CMDS": "",
+            "INPUT_KERNEL_VERSION": "",
+            "INPUT_KERNEL_IMAGE_DIGEST": "",
+            "INPUT_CONTAINER_DISK_IMAGE": "",
+            "INPUT_DISTRO": "",
+            "INPUT_HOST_DEVICES": "",
+            "INPUT_ARCHITECTURE": "",
+            "INPUT_ROOT_DEVICE": "",
+            "INPUT_ROOT_FLAGS": "",
+        })
+        self.environment.pop("GITLAB_CI", None)
+        self.environment.pop("CI_VM_NAME", None)
+
+    def clear_log(self):
+        self.log_path.write_text("")
+
+    def run_action(self, action, *arguments, overrides=None, unset=()):
+        environment = self.environment.copy()
+        for name in unset:
+            environment.pop(name, None)
+        environment.update(overrides or {})
+        result = subprocess.run(
+            ["bash", str(ENTRYPOINT), action, *arguments],
+            cwd=self.directory, env=environment, text=True, capture_output=True, timeout=30,
+        )
+        calls = [json.loads(line) for line in self.log_path.read_text().splitlines()]
+        return result, calls
+
+    @staticmethod
+    def tool_calls(calls, tool):
+        return [call[1:] for call in calls if Path(call[0]).name == tool]
+
+    def expected_identity_option(self):
+        return f"--identity-file={self.directory.resolve() / 'identity'}"
+
+    def expected_vm_name(self):
+        leg_hash = hashlib.sha1(b"runner-1").hexdigest()[:8]
+        return f"vm-runner-linux-blktests-example-test-42-{leg_hash}"
+
+    def test_exec_vm_uses_explicit_vm_name_and_ssh_arguments(self):
+        result, calls = self.run_action(
+            "exec_vm", "uname -r", overrides={"CI_VM_NAME": "vm-test-1"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tool_calls(calls, "virtctl"), [[
+            "ssh", "-n", "ci-vm-test", "runner@vmi/vm-test-1",
+            self.expected_identity_option(), "--local-ssh-opts=-o StrictHostKeyChecking=no",
+            "--command=uname -r",
+        ]])
+
+    def test_exec_vm_propagates_virtctl_status(self):
+        result, _ = self.run_action(
+            "exec_vm", "uname -r",
+            overrides={"CI_VM_NAME": "vm-test-1", "STUB_VIRTCTL_EXIT": "7"},
+        )
+        self.assertEqual(result.returncode, 7)
+
+    def test_exec_vm_allows_an_empty_command(self):
+        result, calls = self.run_action("exec_vm", "", overrides={"CI_VM_NAME": "vm-test-1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tool_calls(calls, "virtctl")[0][-1], "--command=")
+
+    def test_exec_vm_prepends_freebsd_environment(self):
+        result, calls = self.run_action(
+            "exec_vm", "uname -r",
+            overrides={"CI_VM_NAME": "vm-test-1", "INPUT_DISTRO": "freebsd"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.tool_calls(calls, "virtctl")[0][-1],
+            "--command=set -a; . /etc/ci-devices.env; set +a\nuname -r",
+        )
+
+    def test_run_ssh_cmds_creates_vm_then_runs_the_command(self):
+        result, calls = self.run_action("run_ssh_cmds", overrides={"INPUT_RUN_CMDS": "echo hello"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        kubectl_calls = self.tool_calls(calls, "kubectl")
+        virtctl_calls = self.tool_calls(calls, "virtctl")
+        vm_create = ["create", "-n", "ci-vm-test", "-f", "vm.yml"]
+        self.assertIn(vm_create, kubectl_calls)
+        self.assertEqual(len(virtctl_calls), 2)
+        self.assertIn("/vm-ready", virtctl_calls[0][-1])
+        self.assertEqual(
+            virtctl_calls[1],
+            [
+                "ssh", "-n", "ci-vm-test", f"runner@vmi/{self.expected_vm_name()}",
+                self.expected_identity_option(), "--local-ssh-opts=-o StrictHostKeyChecking=no",
+                "--command=echo hello",
+            ],
+        )
+        self.assertEqual(Path(calls[-1][0]).name, "virtctl")
+        vm_create_index = next(
+            index for index, call in enumerate(calls) if call[1:] == vm_create
+        )
+        readiness_index = next(
+            index for index, call in enumerate(calls)
+            if Path(call[0]).name == "virtctl"
+            and any("/vm-ready" in arg for arg in call if arg.startswith("--command="))
+        )
+        self.assertLess(vm_create_index, readiness_index)
+        configmap = json.loads(self.configmap_path.read_text())
+        self.assertEqual(
+            configmap["metadata"]["labels"]["ci.blktests.io/runner-uid"],
+            "0f0e0d0c-0b0a-4908-8706-050403020100",
+        )
+
+    def test_vm_creation_stops_on_untrusted_kernel_digest(self):
+        for action in ("run_ssh_cmds", "create_vm"):
+            with self.subTest(action=action):
+                self.clear_log()
+                result, calls = self.run_action(
+                    action,
+                    overrides={
+                        "INPUT_KERNEL_VERSION": "linus-master",
+                        "INPUT_KERNEL_IMAGE_DIGEST": "",
+                    },
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("has no trusted digest", result.stderr)
+                kubectl_calls = self.tool_calls(calls, "kubectl")
+                self.assertNotIn(["create", "-n", "ci-vm-test", "-f", "vm.yml"], kubectl_calls)
+                self.assertEqual(self.tool_calls(calls, "virtctl"), [])
+
+    def test_run_ssh_cmds_stops_when_vm_creation_fails(self):
+        result, calls = self.run_action(
+            "run_ssh_cmds", overrides={"STUB_FAIL_VM_CREATE": "1"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        kubectl_calls = self.tool_calls(calls, "kubectl")
+        self.assertFalse(any(call[0] == "wait" for call in kubectl_calls))
+        self.assertEqual(self.tool_calls(calls, "virtctl"), [])
+
+    def test_create_vm_stops_after_readiness(self):
+        result, calls = self.run_action("create_vm")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(["create", "-n", "ci-vm-test", "-f", "vm.yml"],
+                      self.tool_calls(calls, "kubectl"))
+        virtctl_calls = self.tool_calls(calls, "virtctl")
+        self.assertEqual(len(virtctl_calls), 1)
+        self.assertIn("/vm-ready", virtctl_calls[-1][-1])
+
+    def test_create_vm_runs_without_input_variables(self):
+        input_variables = [name for name in self.environment if name.startswith("INPUT_")]
+        result, _ = self.run_action("create_vm", unset=input_variables)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('kernel_version: ""', (self.directory / "vm-data.yaml").read_text())
+
+    def test_copy_to_vm_preserves_source_and_destination_paths(self):
+        result, calls = self.run_action(
+            "copy_to_vm", "./local", "/tmp/target", overrides={"CI_VM_NAME": "vm-agent-1"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tool_calls(calls, "virtctl"), [[
+            "scp", "-n", "ci-vm-test", self.expected_identity_option(),
+            "--local-ssh-opts=-o StrictHostKeyChecking=no", "-r",
+            "./local", "runner@vmi/vm-agent-1:/tmp/target",
+        ]])
+
+    def test_copy_from_vm_preserves_source_and_destination_paths(self):
+        result, calls = self.run_action(
+            "copy_from_vm", "results", "out", overrides={"CI_VM_NAME": "vm-agent-1"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tool_calls(calls, "virtctl"), [[
+            "scp", "-n", "ci-vm-test", self.expected_identity_option(),
+            "--local-ssh-opts=-o StrictHostKeyChecking=no", "-r",
+            "runner@vmi/vm-agent-1:results", "out",
+        ]])
+
+    def test_extract_test_artifacts_uses_copy_from_vm(self):
+        result, calls = self.run_action(
+            "extract_test_artifacts_for_upload", "results", overrides={"CI_VM_NAME": "vm-agent-1"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tool_calls(calls, "virtctl"), [[
+            "scp", "-n", "ci-vm-test", self.expected_identity_option(),
+            "--local-ssh-opts=-o StrictHostKeyChecking=no", "-r",
+            "runner@vmi/vm-agent-1:/home/runner/results", "artifacts",
+        ]])
+        self.assertTrue((self.directory / "artifacts").is_dir())
+
+    def test_save_vm_console_resolves_the_launcher_pod(self):
+        result, calls = self.run_action(
+            "save_vm_console", "out.log", overrides={"CI_VM_NAME": "vm-agent-1"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        kubectl_calls = self.tool_calls(calls, "kubectl")
+        self.assertEqual(kubectl_calls, [
+            ["get", "vmi", "vm-agent-1", "-n", "ci-vm-test", "-o", "jsonpath={.metadata.uid}"],
+            ["get", "pods", "-l", "kubevirt.io/created-by=0f0e0d0c-0b0a-4908-8706-050403020100",
+             "-n", "ci-vm-test", "-o", "jsonpath={.items[0].metadata.name}"],
+        ])
+        self.assertIn([
+            "/ci/credentials/client.py", "logs", "virt-launcher-test-abcde", "out.log",
+        ], self.tool_calls(calls, "python3"))
+        self.assertEqual((self.directory / "out.log").read_text(), "console fixture\n")
+
+    def test_extract_dmesg_logs_writes_description_and_console(self):
+        result, calls = self.run_action("extract_dmesg_logs", overrides={"CI_VM_NAME": "vm-agent-1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.directory / "dmesg-logs/vmi-description.log").is_file())
+        self.assertEqual((self.directory / "dmesg-logs/dmesg.log").read_text(), "console fixture\n")
+        self.assertTrue(any(
+            call[1:4] == ["describe", "vmi", "vm-agent-1"]
+            for call in calls if Path(call[0]).name == "kubectl"
+        ))
+
+    def test_argument_errors_print_usage_without_virtctl(self):
+        cases = (
+            ("exec_vm", ()),
+            ("copy_to_vm", ("./local",)),
+            ("copy_from_vm", ("", "out")),
+            ("save_vm_console", ()),
+        )
+        for action, arguments in cases:
+            with self.subTest(action=action):
+                self.clear_log()
+                result, calls = self.run_action(action, *arguments)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("usage:", result.stderr)
+                self.assertEqual(self.tool_calls(calls, "virtctl"), [])
+
+    def test_ci_vm_name_override_is_validated(self):
+        result, calls = self.run_action("exec_vm", "uname -r", overrides={"CI_VM_NAME": "vm-agent-1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("runner@vmi/vm-agent-1", self.tool_calls(calls, "virtctl")[0])
+
+        for vm_name in ("Bad_Name", "a" * 64):
+            with self.subTest(vm_name=vm_name):
+                self.clear_log()
+                result, calls = self.run_action(
+                    "exec_vm", "uname -r", overrides={"CI_VM_NAME": vm_name},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    "ERROR: CI_VM_NAME must be a DNS label of at most 63 characters.",
+                    result.stderr,
+                )
+                self.assertEqual(self.tool_calls(calls, "virtctl"), [])
 
 
 def render_registry_gateway(overrides=None):

@@ -44,6 +44,7 @@ storage-related kernel contribution is proposed, on real hardware.
   - [Update KubeVirt](#update-kubevirt)
   - [Run virsh in a virt-launcher pod](#run-virsh-in-a-virt-launcher-pod)
   - [Run an Ansible playbook inside a KubeVirt VM](#run-an-ansible-playbook-inside-a-kubevirt-vm)
+  - [Drive a test VM step by step](#drive-a-test-vm-step-by-step)
 - [Roadmap](#roadmap)
 
 ## Architecture
@@ -1401,6 +1402,31 @@ KubeVirt VMs instead of virtctl:
 ```
 ssh user@vmi/vmname.namespace -i $HOME/.ssh/identity -F $HOME/.ssh/virtctl-proxy-config
 ```
+
+### Drive a test VM step by step
+
+Callers outside GitHub Actions and GitLab CI can invoke the KubeVirt entrypoint
+one step at a time from a pod that holds a workload session (`/ci/credentials`).
+Set `CI_VM_NAME` and run every step from the same working directory used to
+create the VM. The directory keeps the VM's SSH key and manifests between calls.
+
+Set any needed `INPUT_*` variables as you would for the action, then run:
+
+```sh
+ENTRYPOINT=/path/to/kubevirt-action/entrypoint.sh
+export CI_VM_NAME=vm-agent-1
+"$ENTRYPOINT" install_requirements
+"$ENTRYPOINT" create_vm
+"$ENTRYPOINT" exec_vm 'uname -r'
+"$ENTRYPOINT" copy_to_vm ./local /tmp/target
+"$ENTRYPOINT" copy_from_vm results out
+"$ENTRYPOINT" save_vm_console ./console.log
+"$ENTRYPOINT" cleanup_vm
+```
+
+Relative VM paths for `copy_to_vm` and `copy_from_vm` start in the VM user's
+home directory. `run_ssh_cmds` remains available for CI and is equivalent to
+`create_vm` followed by `exec_vm "$INPUT_RUN_CMDS"`.
 
 ## Roadmap
 

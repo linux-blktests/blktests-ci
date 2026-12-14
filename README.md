@@ -1092,6 +1092,12 @@ Kernel images are shared CI artifacts. The service permits kernel publication,
 while infrastructure images use the operator publishing helper. Ansible deploys
 the kernel builder, workload service, kpd and GitLab runner images by digest.
 
+The gateway accepts pushes only for `private_registry_push_repositories`, which
+defaults to `linux-kernel-containerdisk`. Anyone who can reach the registry
+service can push to listed repositories, so list only images that consumers pin
+by digest. Nightly cleanup prunes only `linux-kernel-containerdisk`. Images in
+other listed repositories remain until an operator deletes them.
+
 ### The test VM container disk
 
 Manage the `kubevirt-runner` and `blktests` package bundles in

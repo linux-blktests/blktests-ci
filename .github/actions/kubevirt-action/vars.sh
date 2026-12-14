@@ -39,6 +39,14 @@ if [ "${max_repo_len}" -gt 0 ] && [ -n "${repo_slug}" ]; then
 else
   export vm_name="vm-runner-${vm_suffix}"
 fi
+# Callers outside GitHub Actions and GitLab CI name their VMs explicitly.
+if [ -n "${CI_VM_NAME:-}" ]; then
+  if [[ ${#CI_VM_NAME} -gt 63 || ! $CI_VM_NAME =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]]; then
+    echo "ERROR: CI_VM_NAME must be a DNS label of at most 63 characters." >&2
+    return 1
+  fi
+  export vm_name="${CI_VM_NAME}"
+fi
 # Every VM provisions its own dedicated login user via cloud-init, so the SSH
 # user is fixed regardless of the base image's default cloud user.
 export vm_user="runner"

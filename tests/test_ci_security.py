@@ -260,6 +260,20 @@ class ActionInputsTests(unittest.TestCase):
         self.assertNotEqual(invalid_later_alternative.returncode, 0)
         self.assertIn("DNS labels", invalid_later_alternative.stderr)
 
+    def test_prepare_nvme_devices_script_is_valid_bash(self):
+        tasks = yaml.safe_load(
+            (ROOT / "playbooks/roles/k8s-install-kubevirt-actions-runner-controller/tasks/main.yaml").read_text(),
+        )
+        script = next(
+            task["kubernetes.core.k8s"]["definition"]["data"]["prepare-nvme-devices.sh"]
+            for task in tasks
+            if task.get("name") == "Install prepare-nvme-devices configMap"
+        )
+        result = subprocess.run(
+            ["bash", "-n"], input=script, text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_artifact_input_is_passed_as_data(self):
         action = yaml.safe_load((ROOT / ".github/actions/kubevirt-action/action.yaml").read_text())
         step = next(step for step in action["runs"]["steps"] if step.get("id") == "extract_artifact")

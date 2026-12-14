@@ -99,6 +99,13 @@ mitmproxy_private_egress: []
 private_container_registry_size: "800Gi"
 private_registry_gateway_image: "nginx:stable-alpine@sha256:8eb2b5540eae779603cc3db84b3986a15ecb5308b54303146eee9837c137b51a"
 
+# Repositories that clients reaching the registry service may push to.
+# Kernel build Jobs push linux-kernel-containerdisk, so keep it listed.
+# Every repository stays readable. Infrastructure images use the operator
+# publishing helper.
+private_registry_push_repositories:
+  - linux-kernel-containerdisk
+
 # Days a linux-kernel-containerdisk is kept before the nightly registry-cleanup
 # CronJob deletes it. Every CI run pushes a new one, so keep this low enough to
 # fit in private_container_registry_size.

@@ -19,9 +19,11 @@ http {
     map "$request_method:$uri" $registry_allowed {
         default 0;
         "~^(GET|HEAD):" 1;
-        "~^POST:/v2/linux-kernel-containerdisk/blobs/uploads/$" 1;
-        "~^(PATCH|PUT|DELETE):/v2/linux-kernel-containerdisk/blobs/uploads/[A-Za-z0-9_.=-]+$" 1;
-        "~^PUT:/v2/linux-kernel-containerdisk/manifests/[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$" 1;
+{% for repository in private_registry_push_repositories | unique %}
+        "~^POST:/v2/{{ repository | replace('.', '\\.') }}/blobs/uploads/$" 1;
+        "~^(PATCH|PUT|DELETE):/v2/{{ repository | replace('.', '\\.') }}/blobs/uploads/[A-Za-z0-9_.=-]+$" 1;
+        "~^PUT:/v2/{{ repository | replace('.', '\\.') }}/manifests/[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$" 1;
+{% endfor %}
     }
 
     server {

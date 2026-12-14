@@ -303,7 +303,7 @@ function dump_vm_diagnostics() {
   fi
 }
 
-function run_ssh_cmds() {
+function create_vm() {
   local runner_uid
   runner_uid=$(bash "$(dirname "$0")/runner-identity.sh") || {
     echo "ERROR: a pod-bound runner credential is required." >&2
@@ -313,7 +313,7 @@ function run_ssh_cmds() {
     ssh-keygen -b 2048 -t rsa -f ./identity -q -N ""
   fi
   export vm_ssh_authorized_keys=$(cat ./identity.pub | xargs)
-  export kernel_version="${INPUT_KERNEL_VERSION}"
+  export kernel_version="${INPUT_KERNEL_VERSION:-}"
   export kernel_image_digest="${INPUT_KERNEL_IMAGE_DIGEST:-}"
 
   if [[ -n $kernel_image_digest ]]; then
@@ -437,8 +437,14 @@ EOF
     echo "Waiting for VM to be up and running (timeout in $(( ready_deadline - SECONDS ))s)"
     sleep 10
   done
+}
 
-  run_cmds="${INPUT_RUN_CMDS}"
+function exec_vm() {
+  if [ "$#" -ne 1 ]; then
+    echo "usage: exec_vm <command>" >&2
+    return 1
+  fi
+  local run_cmds="$1"
   # Linux guests export the test devices and the proxy via /etc/environment
   # (pam_env). FreeBSD has no equivalent, so source the file the guest wrote
   # them to.
@@ -451,6 +457,31 @@ ${run_cmds}"
   virtctl ssh -n "$vm_namespace" ${vm_user}@vmi/${vm_name} "${ssh_options[@]}" --command="${run_cmds}"
 }
 
+function run_ssh_cmds() {
+  create_vm
+  exec_vm "${INPUT_RUN_CMDS}"
+}
+
+function copy_to_vm() {
+  if [ "$#" -ne 2 ] || [ -z "${1:-}" ] || [ -z "${2:-}" ]; then
+    echo "usage: copy_to_vm <local path> <vm path>" >&2
+    return 1
+  fi
+  local local_path="$1" vm_path="$2"
+  virtctl scp -n "$vm_namespace" "${ssh_options[@]}" -r \
+    "$local_path" "${vm_user}@vmi/${vm_name}:${vm_path}"
+}
+
+function copy_from_vm() {
+  if [ "$#" -ne 2 ] || [ -z "${1:-}" ] || [ -z "${2:-}" ]; then
+    echo "usage: copy_from_vm <vm path> <local path>" >&2
+    return 1
+  fi
+  local vm_path="$1" local_path="$2"
+  virtctl scp -n "$vm_namespace" "${ssh_options[@]}" -r \
+    "${vm_user}@vmi/${vm_name}:${vm_path}" "$local_path"
+}
+
 function extract_test_artifacts_for_upload() {
   if [ -z "$1" ]; then
     echo "Error: The VM directory to upload must be specified."
@@ -459,7 +490,7 @@ function extract_test_artifacts_for_upload() {
   vm_artifact_upload_dir="$1"
   rm -rf artifacts
   mkdir artifacts
-  virtctl scp -n "$vm_namespace" "${ssh_options[@]}" -r "${vm_user}@vmi/${vm_name}:/home/${vm_user}/${vm_artifact_upload_dir}" artifacts
+  copy_from_vm "/home/${vm_user}/${vm_artifact_upload_dir}" artifacts
 }
 
 function extract_kernel_artifacts() {
@@ -497,9 +528,18 @@ function extract_dmesg_logs() {
   rm -rf dmesg-logs
   mkdir dmesg-logs
   kubectl describe vmi $vm_name -n "$vm_namespace" > ./dmesg-logs/vmi-description.log
+  save_vm_console ./dmesg-logs/dmesg.log
+}
+
+function save_vm_console() {
+  if [ "$#" -ne 1 ] || [ -z "${1:-}" ]; then
+    echo "usage: save_vm_console <destination file>" >&2
+    return 1
+  fi
+  local destination_file="$1" vmi_uid log_pod_name
   vmi_uid=$(kubectl get vmi "${vm_name}" -n "$vm_namespace" -o jsonpath='{.metadata.uid}')
   log_pod_name=$(kubectl get pods -l kubevirt.io/created-by="${vmi_uid}" -n "$vm_namespace" -o jsonpath='{.items[0].metadata.name}')
-  python3 /ci/credentials/client.py logs "$log_pod_name" ./dmesg-logs/dmesg.log
+  python3 /ci/credentials/client.py logs "$log_pod_name" "$destination_file"
 }
 
 function cleanup_vm() {
@@ -544,6 +584,26 @@ case "$1" in
   cleanup_vm)
     vm_namespace="$(get_vm_namespace)"
     cleanup_vm
+    ;;
+  create_vm)
+    vm_namespace="$(get_vm_namespace)"
+    create_vm "${@:2}"
+    ;;
+  exec_vm)
+    vm_namespace="$(get_vm_namespace)"
+    exec_vm "${@:2}"
+    ;;
+  copy_to_vm)
+    vm_namespace="$(get_vm_namespace)"
+    copy_to_vm "${@:2}"
+    ;;
+  copy_from_vm)
+    vm_namespace="$(get_vm_namespace)"
+    copy_from_vm "${@:2}"
+    ;;
+  save_vm_console)
+    vm_namespace="$(get_vm_namespace)"
+    save_vm_console "${@:2}"
     ;;
   *)
     echo "Unknown action $1"

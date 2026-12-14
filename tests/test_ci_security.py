@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import tarfile
@@ -36,6 +37,61 @@ def render_registry_gateway(overrides=None):
         template_path.read_text(),
     )
     return template.render(**variables).strip()
+
+
+class RegistryGatewayTemplateTests(unittest.TestCase):
+    def test_default_push_rules_match_the_existing_policy(self):
+        rendered = render_registry_gateway()
+        rules = [line for line in rendered.splitlines() if ":/v2/" in line]
+        self.assertEqual(rules, [
+            '        "~^POST:/v2/linux-kernel-containerdisk/blobs/uploads/$" 1;',
+            '        "~^(PATCH|PUT|DELETE):/v2/linux-kernel-containerdisk/blobs/uploads/[A-Za-z0-9_.=-]+$" 1;',
+            '        "~^PUT:/v2/linux-kernel-containerdisk/manifests/[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$" 1;',
+        ])
+        self.assertIn('        "~^(GET|HEAD):" 1;', rendered.splitlines())
+
+    def test_additional_repositories_are_escaped_and_deduplicated(self):
+        rendered = render_registry_gateway({
+            "private_registry_push_repositories": [
+                "linux-kernel-containerdisk", "fixture/allowed.repo", "fixture/allowed.repo",
+            ],
+        })
+        for rule in (
+            '        "~^POST:/v2/fixture/allowed\\.repo/blobs/uploads/$" 1;',
+            '        "~^(PATCH|PUT|DELETE):/v2/fixture/allowed\\.repo/blobs/uploads/[A-Za-z0-9_.=-]+$" 1;',
+            '        "~^PUT:/v2/fixture/allowed\\.repo/manifests/[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$" 1;',
+        ):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, rendered.splitlines())
+                self.assertEqual(rendered.splitlines().count(rule), 1)
+        kernel_rules = [
+            line for line in rendered.splitlines() if "linux-kernel-containerdisk" in line
+        ]
+        self.assertEqual(kernel_rules, [
+            '        "~^POST:/v2/linux-kernel-containerdisk/blobs/uploads/$" 1;',
+            '        "~^(PATCH|PUT|DELETE):/v2/linux-kernel-containerdisk/blobs/uploads/[A-Za-z0-9_.=-]+$" 1;',
+            '        "~^PUT:/v2/linux-kernel-containerdisk/manifests/[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$" 1;',
+        ])
+
+    def test_repository_name_assert_matches_the_registry_policy(self):
+        tasks = yaml.safe_load(
+            (ROOT / "playbooks/roles/k8s-install-private-container-registry/tasks/main.yaml").read_text(),
+        )
+        task = next(
+            task for task in tasks
+            if task.get("name") == "Check registry push repository entries" and "loop" in task
+        )
+        expression = next(condition for condition in task["assert"]["that"] if "match(" in condition)
+        pattern = re.search(r"match\('([^']+)'\)", expression).group(1)
+        for name in ("linux-kernel-containerdisk", "fixture/allowed.repo", "agent-image", "a_b"):
+            with self.subTest(name=name):
+                self.assertIsNotNone(re.match(pattern, name))
+        for name in (
+            "Upper", "a..b", "-a", "a-", "a/", "/a", "a//b", "../x", "a/../b",
+            "a b", 'a"b', "a$b",
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(re.match(pattern, name))
 
 
 class ImageExtractionTests(unittest.TestCase):
@@ -485,7 +541,11 @@ class RegistryGatewayTests(unittest.TestCase):
         )
         cls.addClassCleanup(cls.docker, "rm", "-f", cls.registry)
         gateway = cls.directory / "nginx.conf"
-        gateway.write_text(render_registry_gateway())
+        gateway.write_text(render_registry_gateway({
+            "private_registry_push_repositories": [
+                "linux-kernel-containerdisk", "fixture/allowed.repo",
+            ],
+        }))
         gateway.chmod(0o644)
         image = yaml.safe_load((ROOT / "variables.yaml").read_text())["private_registry_gateway_image"]
         cls.gateway = cls.docker(
@@ -585,6 +645,12 @@ Server(("0.0.0.0", 5002), Relay).serve_forever()
         self.assertEqual(self.request("DELETE", path)[0], 403)
         self.assertEqual(self.request("POST", "/v2/infrastructure-fixture/blobs/uploads/")[0], 403)
         self.assertEqual(self.request("DELETE", path, admin=True)[0], 202)
+
+    def test_configurable_repository_upload_succeeds(self):
+        self.push("fixture/allowed.repo", "allowed-test")
+
+    def test_dot_in_repository_rule_is_escaped(self):
+        self.assertEqual(self.request("POST", "/v2/fixture/allowedXrepo/blobs/uploads/")[0], 403)
 
     def test_write_paths_are_normalized(self):
         paths = [

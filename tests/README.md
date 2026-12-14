@@ -13,7 +13,7 @@ go -C tests/admission test -count=1 ./...
 git diff --check
 ```
 
-Without `CI_CONTAINER_TESTS=1`, the four Docker integration checks are skipped.
+Without `CI_CONTAINER_TESTS=1`, the six Docker integration checks are skipped.
 They use temporary local registries, remove their containers, and do not push
 to a deployment registry.
 

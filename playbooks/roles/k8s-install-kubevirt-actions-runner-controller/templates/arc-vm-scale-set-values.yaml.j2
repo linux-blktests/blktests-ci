@@ -63,6 +63,8 @@ template:
           value: /ci/credentials/config
         - name: KERNEL_BUILDER_IMAGE
           value: {{ kernel_builder_image | tojson }}
+        - name: CI_HOST_DEVICE_TYPES
+          value: {{ pci_device_labels | default([]) | join(',') | tojson }}
 {% if mitmproxy_enabled %}
         - name: HTTP_PROXY
           value: http://mitmproxy.mitmproxy.svc.cluster.local:8080

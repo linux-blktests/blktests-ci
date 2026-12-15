@@ -261,18 +261,38 @@ class ActionInputsTests(unittest.TestCase):
         self.assertIn("DNS labels", invalid_later_alternative.stderr)
 
     def test_prepare_nvme_devices_script_is_valid_bash(self):
-        tasks = yaml.safe_load(
-            (ROOT / "playbooks/roles/k8s-install-kubevirt-actions-runner-controller/tasks/main.yaml").read_text(),
+        roles = (
+            "k8s-install-kubevirt-actions-runner-controller",
+            "k8s-install-gitlab-runner",
         )
-        script = next(
-            task["kubernetes.core.k8s"]["definition"]["data"]["prepare-nvme-devices.sh"]
-            for task in tasks
-            if task.get("name") == "Install prepare-nvme-devices configMap"
-        )
-        result = subprocess.run(
-            ["bash", "-n"], input=script, text=True, capture_output=True, timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        scripts = {}
+        for role in roles:
+            with self.subTest(role=role):
+                tasks = yaml.safe_load(
+                    (ROOT / "playbooks/roles" / role / "tasks/main.yaml").read_text(),
+                )
+                script = next(
+                    task["kubernetes.core.k8s"]["definition"]["data"]["prepare-nvme-devices.sh"]
+                    for task in tasks
+                    if task.get("name") == "Install prepare-nvme-devices configMap"
+                )
+                self.assertIn("/sys/bus/pci/drivers/mpt3sas/0000:*", script)
+                result = subprocess.run(
+                    ["bash", "-n"], input=script, text=True, capture_output=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                scripts[role] = script
+
+        wait_comment = "# mpt3sas exposes attached SCSI disks asynchronously after it binds."
+        surface_comment = "# Surface zoned block devices"
+        wait_blocks = [
+            script[
+                script.index(wait_comment):
+                script.index(surface_comment, script.index(wait_comment))
+            ].rstrip()
+            for script in scripts.values()
+        ]
+        self.assertEqual(wait_blocks[0], wait_blocks[1])
 
     def test_artifact_input_is_passed_as_data(self):
         action = yaml.safe_load((ROOT / ".github/actions/kubevirt-action/action.yaml").read_text())

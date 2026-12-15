@@ -506,6 +506,25 @@ class DeploymentTests(unittest.TestCase):
             for mount in container.get("volumeMounts", []):
                 self.assertIn(mount["name"], volume_names)
 
+    def test_arc_runner_group_renders_without_changing_labels(self):
+        values = self.rendered(
+            "playbooks/roles/k8s-install-kubevirt-actions-runner-controller/templates/arc-vm-scale-set-values.yaml.j2",
+            False,
+            arc_runner_group="restricted",
+            pci_device_labels=["nvme-wdc-zn540", "nvme-wdc-sn640"],
+        )[0]
+        self.assertEqual(values["runnerGroup"], "restricted")
+        self.assertEqual(values["scaleSetLabels"], [
+            "arc-vm-test", "nvme-wdc-zn540", "nvme-wdc-sn640",
+        ])
+
+    def test_arc_runner_group_is_omitted_when_unset(self):
+        values = self.rendered(
+            "playbooks/roles/k8s-install-kubevirt-actions-runner-controller/templates/arc-vm-scale-set-values.yaml.j2",
+            False,
+        )[0]
+        self.assertNotIn("runnerGroup", values)
+
     def test_provider_values_render_with_and_without_proxy(self):
         for proxy in (False, True):
             with self.subTest(proxy=proxy):
@@ -667,6 +686,100 @@ class DeploymentTests(unittest.TestCase):
             patch.object(module, "resolve_kubeconfig", return_value=("/tmp/fixture-kubeconfig", "cli")),
             patch.object(module, "discover", return_value=[scale_set]),
         )
+
+    def test_discover_recovers_runner_group_from_helm_values(self):
+        module = self.load_redeploy()
+        calls = []
+
+        def run_capture(command):
+            calls.append(command)
+            if command[:3] == ["helm", "list", "-A"]:
+                return json.dumps([{
+                    "name": "arc-vm-fixture",
+                    "namespace": "gh-runner-fixture",
+                }])
+            if command[:3] == ["helm", "get", "values"]:
+                return json.dumps({
+                    "githubConfigUrl": "https://github.com/example",
+                    "runnerGroup": "restricted",
+                })
+            raise AssertionError(command)
+
+        with patch.object(module, "run_capture", side_effect=run_capture), \
+                patch.object(module, "_log"):
+            scale_sets = module.discover([module.GITHUB])
+
+        self.assertEqual(len(scale_sets), 1)
+        self.assertEqual(scale_sets[0].config_url, "https://github.com/example")
+        self.assertEqual(scale_sets[0].runner_group, "restricted")
+        self.assertEqual(sum(call[:3] == ["helm", "get", "values"] for call in calls), 1)
+
+    def test_discover_falls_back_to_runner_group_from_autoscaling_runner_set(self):
+        module = self.load_redeploy()
+        calls = []
+
+        def run_capture(command):
+            calls.append(command)
+            if command[:3] == ["helm", "list", "-A"]:
+                return json.dumps([{
+                    "name": "arc-vm-fixture",
+                    "namespace": "gh-runner-fixture",
+                }])
+            if command[:3] == ["helm", "get", "values"]:
+                return json.dumps({"githubConfigUrl": "https://github.com/example"})
+            if command[:3] == ["kubectl", "get", "autoscalingrunnerset"]:
+                return json.dumps({"items": [{
+                    "spec": {
+                        "githubConfigUrl": "https://github.com/example",
+                        "runnerGroup": "restricted",
+                    },
+                }]})
+            raise AssertionError(command)
+
+        with patch.object(module, "run_capture", side_effect=run_capture), \
+                patch.object(module, "_log"):
+            scale_sets = module.discover([module.GITHUB])
+
+        self.assertEqual(len(scale_sets), 1)
+        self.assertEqual(scale_sets[0].runner_group, "restricted")
+        self.assertEqual(sum(call[:3] == ["helm", "get", "values"] for call in calls), 1)
+
+    def test_recreate_argv_always_passes_runner_group(self):
+        module = self.load_redeploy()
+        scale_set = module.RunnerScaleSet(
+            kind=module.GITHUB, release="arc-vm-fixture", namespace="gh-runner-fixture",
+            name="fixture", config_url="https://github.com/example", runner_group="restricted",
+        )
+        extra_vars = json.loads(module.recreate_argv(scale_set)[-1])
+        self.assertEqual(extra_vars["runner_group"], "restricted")
+
+        scale_set.runner_group = ""
+        extra_vars = json.loads(module.recreate_argv(scale_set)[-1])
+        self.assertEqual(extra_vars["runner_group"], "")
+
+    def test_overview_persists_runner_group_and_reads_old_logs(self):
+        module = self.load_redeploy()
+        scale_set = module.RunnerScaleSet(
+            kind=module.GITHUB, release="arc-vm-fixture", namespace="gh-runner-fixture",
+            name="fixture", config_url="https://github.com/example", runner_group="restricted",
+        )
+        overview = module.build_overview([scale_set])
+        self.assertIn("    runner_group: restricted", overview)
+
+        with tempfile.TemporaryDirectory() as directory:
+            overview_file = Path(directory) / "recovery.log"
+            overview_file.write_text(overview)
+            loaded, _ = module.parse_overview(overview_file)
+            self.assertEqual(loaded[0].runner_group, "restricted")
+
+            overview_file.write_text(
+                "[github] fixture\n"
+                "    url: https://github.com/example\n"
+                "    namespace: gh-runner-fixture\n"
+                "    release: arc-vm-fixture\n"
+            )
+            loaded, _ = module.parse_overview(overview_file)
+        self.assertEqual(loaded[0].runner_group, "")
 
     def test_recovery_file_write_failure_stops_before_mutations(self):
         module = self.load_redeploy()

@@ -178,6 +178,88 @@ registry_extract https://registry.invalid test/image "$2" "$3" "$4"
 
 
 class ActionInputsTests(unittest.TestCase):
+    def test_host_devices_selects_the_first_supported_alternative(self):
+        entrypoint = (ROOT / ".github/actions/kubevirt-action/entrypoint.sh").read_text()
+        start = entrypoint.index("function resolve_host_devices() {")
+        end = entrypoint.index("\n}\n", start) + len("\n}\n")
+        function = entrypoint[start:end]
+        unset = object()
+
+        def resolve(input_devices, offered_types=unset):
+            script = (
+                "set -euo pipefail\n"
+                + function
+                + "\nresolve_host_devices\nprintf '%s\\n' \"$host_devices\"\n"
+            )
+            environment = os.environ.copy()
+            environment["INPUT_HOST_DEVICES"] = input_devices
+            if offered_types is unset:
+                environment.pop("CI_HOST_DEVICE_TYPES", None)
+            else:
+                environment["CI_HOST_DEVICE_TYPES"] = offered_types
+            return subprocess.run(
+                ["bash", "-c", script], env=environment, capture_output=True,
+                text=True, timeout=10,
+            )
+
+        alternatives = "nvme-wdc-zn540,nvme-wdc-sn640 || hba-broadcom-sas34xx"
+        first = resolve(alternatives, "nvme-wdc-sn640,nvme-wdc-zn540,nvme-wdc-sn840")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn(
+            "Selected host devices: nvme-wdc-zn540,nvme-wdc-sn640 "
+            "(offered: nvme-wdc-sn640,nvme-wdc-zn540,nvme-wdc-sn840)",
+            first.stdout,
+        )
+        self.assertEqual(json.loads(first.stdout.splitlines()[-1]), [
+            {"name": "nvme-wdc-zn540-0", "deviceName": "devices.kubevirt.io/nvme-wdc-zn540"},
+            {"name": "nvme-wdc-sn640-0", "deviceName": "devices.kubevirt.io/nvme-wdc-sn640"},
+        ])
+
+        second = resolve(alternatives, "hba-broadcom-sas34xx")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(json.loads(second.stdout.splitlines()[-1]), [
+            {"name": "hba-broadcom-sas34xx-0", "deviceName": "devices.kubevirt.io/hba-broadcom-sas34xx"},
+        ])
+
+        no_match = resolve(alternatives, "")
+        self.assertNotEqual(no_match.returncode, 0)
+        self.assertIn("none", no_match.stderr)
+        self.assertIn(alternatives, no_match.stderr)
+
+        missing_types = resolve(alternatives)
+        self.assertNotEqual(missing_types.returncode, 0)
+        self.assertIn("CI_HOST_DEVICE_TYPES", missing_types.stderr)
+
+        explicit = resolve("nvme-wdc-zn540,nvme-wdc-sn640")
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertEqual(json.loads(explicit.stdout.splitlines()[-1]), [
+            {"name": "nvme-wdc-zn540-0", "deviceName": "devices.kubevirt.io/nvme-wdc-zn540"},
+            {"name": "nvme-wdc-sn640-0", "deviceName": "devices.kubevirt.io/nvme-wdc-sn640"},
+        ])
+
+        unavailable = resolve("nvme-wdc-zn540", "hba-broadcom-sas34xx")
+        self.assertNotEqual(unavailable.returncode, 0)
+
+        duplicates = resolve(
+            "nvme-wdc-zn540,nvme-wdc-zn540 || hba-broadcom-sas34xx",
+            "nvme-wdc-zn540",
+        )
+        self.assertEqual(duplicates.returncode, 0, duplicates.stderr)
+        self.assertEqual(json.loads(duplicates.stdout.splitlines()[-1]), [
+            {"name": "nvme-wdc-zn540-0", "deviceName": "devices.kubevirt.io/nvme-wdc-zn540"},
+            {"name": "nvme-wdc-zn540-1", "deviceName": "devices.kubevirt.io/nvme-wdc-zn540"},
+        ])
+
+        empty_alternative = resolve("nvme-wdc-zn540 ||", "nvme-wdc-zn540")
+        self.assertNotEqual(empty_alternative.returncode, 0)
+
+        invalid_later_alternative = resolve(
+            "nvme-wdc-zn540 || invalid_name",
+            "nvme-wdc-zn540",
+        )
+        self.assertNotEqual(invalid_later_alternative.returncode, 0)
+        self.assertIn("DNS labels", invalid_later_alternative.stderr)
+
     def test_artifact_input_is_passed_as_data(self):
         action = yaml.safe_load((ROOT / ".github/actions/kubevirt-action/action.yaml").read_text())
         step = next(step for step in action["runs"]["steps"] if step.get("id") == "extract_artifact")

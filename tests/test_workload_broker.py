@@ -525,6 +525,18 @@ class DeploymentTests(unittest.TestCase):
         )[0]
         self.assertNotIn("runnerGroup", values)
 
+    def test_arc_runner_environment_reports_host_device_types(self):
+        path = "playbooks/roles/k8s-install-kubevirt-actions-runner-controller/templates/arc-vm-scale-set-values.yaml.j2"
+        values = self.rendered(
+            path, False, pci_device_labels=["nvme-wdc-zn540", "nvme-wdc-sn640"],
+        )[0]
+        environment = {item["name"]: item["value"] for item in values["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(environment["CI_HOST_DEVICE_TYPES"], "nvme-wdc-zn540,nvme-wdc-sn640")
+
+        values = self.rendered(path, False, pci_device_labels=[])[0]
+        environment = {item["name"]: item["value"] for item in values["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(environment["CI_HOST_DEVICE_TYPES"], "")
+
     def test_provider_values_render_with_and_without_proxy(self):
         for proxy in (False, True):
             with self.subTest(proxy=proxy):

@@ -27,7 +27,7 @@ inputs:
     required: false
     default: "true"
   host_devices:
-    description: "Comma-separated list of host device short names to attach to the VM (e.g. nvme-wdc-zn540,nvme-wdc-zn540,nvme-wdc-sn640). Duplicates request multiple devices of the same type."
+    description: "Comma-separated list of host device short names to attach to the VM, or alternatives separated by ||, from which the first one this runner set offers is taken (e.g. nvme-wdc-zn540,nvme-wdc-sn640 || hba-broadcom-sas34xx). Duplicates request multiple devices of the same type."
     required: false
     default: ""
   container_disk_image:

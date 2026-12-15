@@ -18,6 +18,10 @@
     - name: github_config_url
       prompt: GitHub organization or repository URL that the runner set should serve
       private: false
+    - name: runner_group
+      prompt: "GitHub runner group of the runner set (empty: keep the current group, or the default group for a new set)"
+      default: ""
+      private: false
     - name: arc_github_app_id
       prompt: "GitHub App ID (leave all three App fields empty to reuse the existing secret)"
       default: ""

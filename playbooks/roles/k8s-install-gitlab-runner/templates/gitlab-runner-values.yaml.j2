@@ -69,6 +69,7 @@ runners:
       environment = [
         "KUBECONFIG=/ci/credentials/config",
         "HOME=/home/runner",
+        "CI_HOST_DEVICE_TYPES={{ pci_device_labels | default([]) | join(',') }}",
         "FF_USE_ADVANCED_POD_SPEC_CONFIGURATION=true",
 {% if mitmproxy_enabled %}
         "HTTP_PROXY=http://mitmproxy.mitmproxy.svc.cluster.local:8080",

@@ -1097,7 +1097,7 @@ the kernel builder, workload service, kpd and GitLab runner images by digest.
 Manage the `kubevirt-runner` and `blktests` package bundles in
 [linux-nvme/ci-containers](https://github.com/linux-nvme/ci-containers).
 
-### Selecting host devices for a GitHub VM
+### Selecting host devices for a VM
 
 The `host_devices` input accepts a comma-separated list or `||`-separated
 alternatives:
@@ -1111,6 +1111,8 @@ alternatives:
 The runner set reports its device types in `CI_HOST_DEVICE_TYPES`. The action
 selects the first alternative whose device types are all offered. If no
 alternative can be served, the step fails immediately.
+GitLab jobs pass the same syntax in `KUBEVIRT_HOST_DEVICES` and get
+`CI_HOST_DEVICE_TYPES` from their runner.
 
 ### FreeBSD test VMs
 

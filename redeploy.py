@@ -151,6 +151,7 @@ class RunnerScaleSet:
     namespace: str     # e.g. gh-runner-linux-blktests
     name: str          # runner_set_name suffix, e.g. linux-blktests
     config_url: str    # githubConfigUrl / gitlabUrl recovered from the cluster
+    runner_group: str = ""
 
     @property
     def label(self) -> str:
@@ -358,29 +359,30 @@ def ssh_agent_has_keys() -> tuple[bool, str]:
 # Discovery
 # --------------------------------------------------------------------------- #
 
-def _helm_release_url(release: str, namespace: str, key: str) -> str | None:
-    """Recover githubConfigUrl / gitlabUrl from a release's computed values."""
+def _helm_release_values(release: str, namespace: str) -> dict:
+    """Read a release's computed values."""
     # -a/--all dumps computed values (supplied + chart defaults), so the key is
     # present regardless of how the value was originally passed.
     out = run_capture(["helm", "get", "values", release, "-n", namespace, "-a", "-o", "json"])
     data = parse_json(out, source=f"helm get values {release}")
-    if isinstance(data, dict):
-        value = data.get(key)
-        if value:
-            return str(value)
-    return None
+    return data if isinstance(data, dict) else {}
 
 
-def _github_url_fallback(namespace: str) -> str | None:
-    """Fall back to the AutoscalingRunnerSet CR for the GitHub config URL."""
+def _github_runner_set_fallback(namespace: str) -> dict:
+    """Fall back to the AutoscalingRunnerSet CR for its config URL and group."""
     try:
         out = run_capture([
-            "kubectl", "get", "autoscalingrunnerset", "-n", namespace,
-            "-o", "jsonpath={.items[0].spec.githubConfigUrl}",
+            "kubectl", "get", "autoscalingrunnerset", "-n", namespace, "-o", "json",
         ])
     except RedeployError:
-        return None
-    return out.strip() or None
+        return {}
+    data = parse_json(out, source=f"AutoscalingRunnerSet in {namespace}")
+    if not isinstance(data, dict):
+        return {}
+    items = data.get("items", [])
+    if not items:
+        return {}
+    return items[0].get("spec", {})
 
 
 def discover(kinds: list[str]) -> list[RunnerScaleSet]:
@@ -398,12 +400,20 @@ def discover(kinds: list[str]) -> list[RunnerScaleSet]:
             if not suffix:
                 _log(f"  skipping release {name!r} in {namespace}: empty runner name")
                 break
-            url = _helm_release_url(name, namespace, meta["values_url_key"])
-            if url is None and kind == GITHUB:
-                url = _github_url_fallback(namespace)
+            values = _helm_release_values(name, namespace)
+            url = values.get(meta["values_url_key"])
+            runner_group = ""
+            if kind == GITHUB:
+                runner_group = str(values.get("runnerGroup") or "")
+                if not url or not runner_group:
+                    runner_set_values = _github_runner_set_fallback(namespace)
+                    if not url:
+                        url = runner_set_values.get("githubConfigUrl")
+                    if not runner_group:
+                        runner_group = str(runner_set_values.get("runnerGroup") or "")
             found.append(RunnerScaleSet(
                 kind=kind, release=name, namespace=namespace, name=suffix,
-                config_url=url or "",
+                config_url=str(url or ""), runner_group=runner_group,
             ))
             break
     found.sort(key=lambda s: (s.kind, s.name))
@@ -412,6 +422,7 @@ def discover(kinds: list[str]) -> list[RunnerScaleSet]:
 
 _OVERVIEW_HEADER_RE = re.compile(r"^\[(github|gitlab)\]\s+(.+?)\s*$")
 _OVERVIEW_FIELD_RE = re.compile(r"^(url|namespace|release):\s*(.+?)\s*$")
+_OVERVIEW_RUNNER_GROUP_RE = re.compile(r"^runner_group:\s*(.*?)\s*$")
 _OVERVIEW_KUBECONFIG_RE = re.compile(r"^Target cluster kubeconfig:\s+(.+?)\s+\(from .+\)$")
 
 
@@ -437,6 +448,7 @@ def parse_overview(path: Path) -> tuple[list[RunnerScaleSet], str | None]:
             kind=current["kind"], release=current["release"],
             namespace=current["namespace"], name=current["name"],
             config_url=current["url"],
+            runner_group=current.get("runner_group", ""),
         ))
         current = None
 
@@ -455,6 +467,10 @@ def parse_overview(path: Path) -> tuple[list[RunnerScaleSet], str | None]:
             field = _OVERVIEW_FIELD_RE.match(stripped)
             if field:
                 current[field.group(1)] = field.group(2)
+            else:
+                runner_group = _OVERVIEW_RUNNER_GROUP_RE.match(stripped)
+                if runner_group:
+                    current["runner_group"] = runner_group.group(1)
     flush()
 
     if not sets:
@@ -721,6 +737,7 @@ def recreate_argv(scale_set: RunnerScaleSet, *, relative: bool = False,
         extra_vars = {
             "runner_set_name": scale_set.name,
             "github_config_url": scale_set.config_url,
+            "runner_group": scale_set.runner_group,
             "arc_github_app_id": "",
             "arc_github_app_installation_id": "",
             "arc_github_app_private_key_path": "",
@@ -846,6 +863,7 @@ def build_overview(scale_sets: list[RunnerScaleSet], *, reloaded_from: Path | No
             f"    url:       {s.config_url}",
             f"    namespace: {s.namespace}",
             f"    release:   {s.release}",
+            f"    runner_group: {s.runner_group}",
             f"    redeploy:  {shlex.join(recreate_argv(s, relative=True, kubeconfig=cmd_kubeconfig))}",
             "",
         ]

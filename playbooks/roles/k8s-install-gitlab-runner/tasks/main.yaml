@@ -205,6 +205,26 @@
             done
           done
 
+          # mpt3sas exposes attached SCSI disks asynchronously after it binds.
+          if compgen -G '/sys/bus/pci/drivers/mpt3sas/0000:*' >/dev/null; then
+            previous_scsi_disks=
+            stable_scsi_seconds=0
+            for _ in {1..120}; do
+              udevadm settle || true
+              scsi_disks=$(find /sys/class/scsi_disk -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort || true)
+              if [[ -n "$scsi_disks" && "$scsi_disks" == "$previous_scsi_disks" ]]; then
+                stable_scsi_seconds=$((stable_scsi_seconds + 1))
+                if [[ "$stable_scsi_seconds" -ge 10 ]]; then
+                  break
+                fi
+              else
+                stable_scsi_seconds=0
+              fi
+              previous_scsi_disks="$scsi_disks"
+              sleep 1
+            done
+          fi
+
           # Surface zoned block devices to the test runner as ZBD<N> and
           # conventional NVMe namespaces as BDEV<N> via /etc/environment.
           #

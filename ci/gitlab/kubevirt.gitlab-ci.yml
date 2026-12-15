@@ -19,6 +19,8 @@
 #     variables:
 #       KUBEVIRT_KERNEL_VERSION: "6.18.0"
 #       KUBEVIRT_HOST_DEVICES: "nvme-wdc-zn540,nvme-wdc-zn540"
+#       # Alternatively, choose the first device list this runner can serve:
+#       # KUBEVIRT_HOST_DEVICES: "nvme-wdc-zn540,nvme-wdc-sn640 || hba-broadcom-sas34xx"
 #       KUBEVIRT_ARTIFACT_UPLOAD_DIR: "results"
 #       KUBEVIRT_RUN_CMDS: |
 #         cd blktests && ./check block

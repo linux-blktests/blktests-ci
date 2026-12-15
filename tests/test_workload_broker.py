@@ -537,6 +537,21 @@ class DeploymentTests(unittest.TestCase):
         environment = {item["name"]: item["value"] for item in values["template"]["spec"]["containers"][0]["env"]}
         self.assertEqual(environment["CI_HOST_DEVICE_TYPES"], "")
 
+    def test_gitlab_runner_environment_reports_host_device_types(self):
+        path = "playbooks/roles/k8s-install-gitlab-runner/templates/gitlab-runner-values.yaml.j2"
+        values = self.rendered(
+            path, False, pci_device_labels=["nvme-wdc-zn540", "hba-broadcom-sas34xx"],
+        )[0]
+        environment = tomllib.loads(values["runners"]["config"])["runners"][0]["environment"]
+        self.assertIn(
+            "CI_HOST_DEVICE_TYPES=nvme-wdc-zn540,hba-broadcom-sas34xx",
+            environment,
+        )
+
+        values = self.rendered(path, False, pci_device_labels=[])[0]
+        environment = tomllib.loads(values["runners"]["config"])["runners"][0]["environment"]
+        self.assertIn("CI_HOST_DEVICE_TYPES=", environment)
+
     def test_provider_values_render_with_and_without_proxy(self):
         for proxy in (False, True):
             with self.subTest(proxy=proxy):

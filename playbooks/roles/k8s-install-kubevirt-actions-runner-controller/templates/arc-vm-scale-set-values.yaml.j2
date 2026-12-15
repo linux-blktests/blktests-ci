@@ -8,6 +8,9 @@ githubConfigUrl: "{{ github_config_url }}"
 githubConfigSecret: "{{ github_config_secret }}"
 maxRunners: 3
 minRunners: 0
+{% if arc_runner_group | default('') %}
+runnerGroup: {{ arc_runner_group | default('') | tojson }}
+{% endif %}
 scaleSetLabels:
   - "arc-vm-{{ repo_name }}"
 {% for label in pci_device_labels | default([]) %}

@@ -432,6 +432,24 @@
   set_fact:
     pci_device_labels: "{{ cluster_nodes.resources | map(attribute='status.allocatable', default={}) | map('dict2items') | flatten | selectattr('key', 'in', permitted_pci_devices) | selectattr('value', '!=', '0') | map(attribute='key') | map('regex_replace', '^devices.kubevirt.io/', '') | unique | list }}"
 
+- name: "Initialize the requested ARC runner group"
+  set_fact:
+    arc_runner_group: "{{ runner_group | default('', true) | trim }}"
+
+- name: "Query the existing ARC runner set when no group was requested"
+  kubernetes.core.k8s_info:
+    api_version: actions.github.com/v1alpha1
+    kind: AutoscalingRunnerSet
+    name: "arc-vm-{{ runner_set_name }}"
+    namespace: "gh-runner-{{ runner_set_name }}"
+  register: existing_arc_runner_set
+  when: not arc_runner_group
+
+- name: "Keep the existing ARC runner group when none was requested"
+  set_fact:
+    arc_runner_group: "{{ ((existing_arc_runner_set.resources | default([]) | first | default({})).get('spec', {})).get('runnerGroup', '') }}"
+  when: not arc_runner_group
+
 - name: "Ensure the scratch directory exists"
   file:
     path: "{{ ansible_tmp_dir }}"

@@ -181,33 +181,104 @@ function install_build_requirements() {
 }
 
 function resolve_host_devices() {
-  local devices_json="[]"
+  function _trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    printf '%s' "${s%"${s##*[![:space:]]}"}"
+  }
 
-  if [ -n "${INPUT_HOST_DEVICES:-}" ]; then
-    # Parse comma-separated short device names into a JSON array
-    # Duplicates are supported to request multiple devices of the same type
-    declare -A device_counters
-    devices_json="["
-    local first=true
-    IFS=',' read -ra DEVICES <<< "${INPUT_HOST_DEVICES}"
-    for dev in "${DEVICES[@]}"; do
-      dev=$(echo "$dev" | xargs) # trim whitespace
-      [ -z "$dev" ] && continue
-      if [[ ! $dev =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ || ${#dev} -gt 63 ]]; then
-        echo "ERROR: host device names must be DNS labels." >&2
+  local devices_json="[]"
+  local input_devices="$(_trim "${INPUT_HOST_DEVICES:-}")"
+
+  if [ -n "$input_devices" ]; then
+    local -a alternatives=()
+    local remaining="$input_devices"
+    local alternative
+    while [[ "$remaining" == *'||'* ]]; do
+      alternative="$(_trim "${remaining%%||*}")"
+      if [ -z "$alternative" ]; then
+        echo "ERROR: host_devices alternatives must not be empty." >&2
         return 1
       fi
-      local count=${device_counters[$dev]:-0}
-      device_counters[$dev]=$((count + 1))
-      local name="${dev}-${count}"
-      if [ "$first" = true ]; then
-        first=false
-      else
-        devices_json+=","
-      fi
-      devices_json+="{\"name\":\"${name}\",\"deviceName\":\"devices.kubevirt.io/${dev}\"}"
+      alternatives+=("$alternative")
+      remaining="${remaining#*||}"
     done
-    devices_json+="]"
+    alternative="$(_trim "$remaining")"
+    if [ -z "$alternative" ]; then
+      echo "ERROR: host_devices alternatives must not be empty." >&2
+      return 1
+    fi
+    alternatives+=("$alternative")
+
+    local offered_set=false
+    local offered_devices="${CI_HOST_DEVICE_TYPES:-}"
+    local offered_display="$(_trim "$offered_devices")"
+    if [ -z "$offered_display" ]; then
+      offered_display="none"
+    fi
+    local -A offered_types=()
+    if [[ ${CI_HOST_DEVICE_TYPES+x} ]]; then
+      offered_set=true
+      local -a offered_list=()
+      IFS=',' read -ra offered_list <<< "$offered_devices"
+      for dev in "${offered_list[@]}"; do
+        dev="$(_trim "$dev")"
+        [ -z "$dev" ] && continue
+        offered_types["$dev"]=1
+      done
+    fi
+
+    local selected_devices
+    local selected_devices_json
+    local found=false
+    for alternative in "${alternatives[@]}"; do
+      local matches=true
+      local candidate_json="["
+      local first=true
+      local -A device_counters=()
+      local -a devices=()
+      IFS=',' read -ra devices <<< "$alternative"
+      for dev in "${devices[@]}"; do
+        dev="$(_trim "$dev")"
+        [ -z "$dev" ] && continue
+        if [[ ! $dev =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ || ${#dev} -gt 63 ]]; then
+          echo "ERROR: host device names must be DNS labels." >&2
+          return 1
+        fi
+        if [ "$offered_set" = true ] && [ -z "${offered_types[$dev]:-}" ]; then
+          matches=false
+        fi
+        local count=${device_counters[$dev]:-0}
+        device_counters[$dev]=$((count + 1))
+        local name="${dev}-${count}"
+        if [ "$first" = true ]; then
+          first=false
+        else
+          candidate_json+=","
+        fi
+        candidate_json+="{\"name\":\"${name}\",\"deviceName\":\"devices.kubevirt.io/${dev}\"}"
+      done
+      candidate_json+="]"
+      if [ "$found" = false ] && [ "$matches" = true ] && \
+          { [ "$offered_set" = true ] || [ "${#alternatives[@]}" -eq 1 ]; }; then
+        selected_devices="$alternative"
+        selected_devices_json="$candidate_json"
+        found=true
+      fi
+    done
+
+    if [ "$offered_set" = false ] && [ "${#alternatives[@]}" -gt 1 ]; then
+      echo "ERROR: host_devices has alternatives, but the runner does not report its device types (CI_HOST_DEVICE_TYPES)." >&2
+      return 1
+    fi
+    if [ "$found" = false ]; then
+      echo "ERROR: no host_devices alternative is available. Alternatives: ${input_devices}; offered types: ${offered_display}." >&2
+      return 1
+    fi
+    if [ "$offered_set" = true ]; then
+      echo "Selected host devices: ${selected_devices} (offered: ${offered_display})"
+    fi
+    devices_json="$selected_devices_json"
   fi
 
   export host_devices="${devices_json}"

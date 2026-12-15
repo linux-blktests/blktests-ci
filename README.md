@@ -640,6 +640,12 @@ The runner scale set `arc-vm-<runner-set-name>` should now appear under
 Settings -> Actions -> Runners of the organization or repository. Workflows
 select it with `runs-on: arc-vm-<runner-set-name>`.
 
+The playbook asks which GitHub runner group to use. Leave it empty to keep an
+existing set's group or put a new set in the default group. Create the group in
+the organization first. Its repository access controls which repositories may
+use the set, and public repositories can use it only if the group allows public
+repositories. `redeploy.py` preserves the group.
+
 ### Debugging
 
 - ARC listeners: `kubectl get pods -n arc-systems`
@@ -1087,6 +1093,21 @@ the kernel builder, workload service, kpd and GitLab runner images by digest.
 
 Manage the `kubevirt-runner` and `blktests` package bundles in
 [linux-nvme/ci-containers](https://github.com/linux-nvme/ci-containers).
+
+### Selecting host devices for a GitHub VM
+
+The `host_devices` input accepts a comma-separated list or `||`-separated
+alternatives:
+
+```yaml
+- uses: <owner>/<repository>/.github/actions/kubevirt-action@<ref>
+  with:
+    host_devices: nvme-wdc-zn540,nvme-wdc-sn640 || hba-broadcom-sas34xx
+```
+
+The runner set reports its device types in `CI_HOST_DEVICE_TYPES`. The action
+selects the first alternative whose device types are all offered. If no
+alternative can be served, the step fails immediately.
 
 ### FreeBSD test VMs
 

@@ -15,16 +15,18 @@
       - ci_workload_client.vm_config_from is string
       - ci_workload_client.vm_config_from | length <= 63
       - ci_workload_client.vm_config_from is match('^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$')
-      - ci_workload_client.host_devices is mapping
+      - ci_workload_client.host_devices is mapping or ci_workload_client.host_devices == 'largest-node'
       - >-
+        ci_workload_client.host_devices == 'largest-node' or
         (ci_workload_client.host_devices | dict2items | map(attribute='key') | select('string')
         | select('match', '^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$') | list | length)
         == (ci_workload_client.host_devices | length)
       - >-
+        ci_workload_client.host_devices == 'largest-node' or
         (ci_workload_client.host_devices | dict2items | map(attribute='value') | select('integer') | list | length)
         == (ci_workload_client.host_devices | length)
       - >-
-        ci_workload_client.host_devices | length == 0 or
+        ci_workload_client.host_devices == 'largest-node' or ci_workload_client.host_devices | length == 0 or
         ci_workload_client.host_devices.values() | min >= 0
       - >-
         ci_workload_client.max_session_seconds is integer

@@ -1086,10 +1086,14 @@ find their templates in the checkout. A pod that mounts the action directories
 elsewhere sets `TEMPLATES_DIR`, `KUBEVIRT_ACTION_DIR` and
 `KERNEL_BUILD_TEMPLATES_DIR`.
 
-The host-device answer sets a per-session drive quota in the ResourceQuota
-of that session's VM namespace. All VMs in one session share the quota.
-Unlisted permitted devices get a quota of zero, so the client cannot request
-them.
+The host-device answer `largest-node` sets each permitted model's
+per-session quota to the highest `status.allocatable` count for that
+resource on any one node when registration runs. This lets one VM
+request all drives of a model held by the largest node. Rerun
+`playbooks/setup-workload-client.yaml` after drives change so the quota
+follows the inventory. A JSON mapping of models to counts is also
+supported. Unlisted permitted devices get a quota of zero. All VMs in
+one session share the quota in that session's VM namespace.
 
 The broker creates each session's objects from the client namespace's
 `ci-workload-settings` ConfigMap, with the broker's own permissions. Whoever

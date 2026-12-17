@@ -88,12 +88,19 @@
   ansible.builtin.set_fact:
     ci_client_permitted_host_device_resources: "{{ ci_workload_client_kubevirt.resources[0].spec.configuration.permittedHostDevices.pciHostDevices | default([]) | map(attribute='resourceName') | unique | list }}"
 
+- name: "Read nodes for largest-node client host-device quota"
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Node
+  register: ci_workload_client_nodes
+  when: (ci_workload_client.host_devices | default('')) == 'largest-node'
+
 - name: "Check that requested client host devices are permitted"
   ansible.builtin.assert:
     that:
       - "('devices.kubevirt.io/' ~ item.key) in ci_client_permitted_host_device_resources"
     fail_msg: "Client '{{ ci_workload_client.namespace }}' requests unpermitted host device '{{ item.key }}'."
-  loop: "{{ ci_workload_client.host_devices | default({}) | dict2items }}"
+  loop: "{{ ({} if (ci_workload_client.host_devices | default({})) == 'largest-node' else (ci_workload_client.host_devices | default({}))) | dict2items }}"
   loop_control:
     label: "{{ ci_workload_client.namespace }}:{{ item.key }}"
 
@@ -103,7 +110,25 @@
 
 - name: "Set quota for every permitted host device"
   ansible.builtin.set_fact:
-    ci_client_host_device_quota: "{{ ci_client_host_device_quota | combine({item: (ci_workload_client.host_devices | default({})).get(item | regex_replace('^devices.kubevirt.io/', ''), 0)}) }}"
+    ci_client_host_device_quota: >-
+      {{ ci_client_host_device_quota | combine({item: (
+        (
+          ci_workload_client_nodes.resources | default([])
+          | map(attribute='status.allocatable', default={})
+          | map('dict2items')
+          | flatten
+          | selectattr('key', 'equalto', item)
+          | map(attribute='value')
+          | map('int')
+          | list
+          | max
+          | default(0)
+        )
+        if (ci_workload_client.host_devices | default({})) == 'largest-node'
+        else (ci_workload_client.host_devices | default({})).get(
+          item | regex_replace('^devices.kubevirt.io/', ''), 0
+        )
+      )}) }}
   loop: "{{ ci_client_permitted_host_device_resources }}"
   loop_control:
     label: "{{ item }}"

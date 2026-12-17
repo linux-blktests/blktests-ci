@@ -16,7 +16,7 @@
       prompt: Runner VM namespace whose disable-hostdev-rom and prepare-nvme-devices ConfigMaps the client's VMs use
       private: false
     - name: workload_client_host_devices
-      prompt: "Per-session drive quota: a JSON object such as {\"nvme-wdc-zn540\": 1}, or empty for none"
+      prompt: "Per-session drive quota: largest-node, a JSON object such as {\"nvme-wdc-zn540\": 1}, or empty for none"
       default: ""
       private: false
     - name: workload_client_max_session_seconds

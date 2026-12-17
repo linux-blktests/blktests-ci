@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -1028,6 +1029,146 @@ class DeploymentTests(unittest.TestCase):
         ):
             with self.subTest(forbidden=forbidden):
                 self.assertEqual([lookup for lookup in file_lookups if forbidden in lookup], [])
+
+    def test_kernel_build_action_uses_overridden_template_and_action_paths(self):
+        if not shutil.which("jq"):
+            self.skipTest("jq is required for the kernel build action path test")
+
+        with tempfile.TemporaryDirectory() as directory:
+            temporary = Path(directory)
+            bin_dir = temporary / "bin"
+            action_dir = temporary / "kubevirt-action"
+            template_dir = temporary / "templates"
+            bin_dir.mkdir()
+            action_dir.mkdir()
+            template_dir.mkdir()
+
+            (action_dir / "runner-identity.sh").write_text(
+                "#!/bin/bash\nprintf '%s\\n' '11111111-1111-1111-1111-111111111111'\n",
+            )
+            (action_dir / "registry.sh").write_text("")
+            for name in (
+                "kernel-build-job.yaml.j2",
+                "kernel-build-job.sh",
+                "build-kernel.sh",
+                "get-base-kernel-artifacts.sh",
+            ):
+                shutil.copyfile(
+                    ROOT / "playbooks/roles/kernel-builder-k8s-job/templates" / name,
+                    template_dir / name,
+                )
+
+            kubectl = bin_dir / "kubectl"
+            kubectl.write_text(
+                """#!/bin/bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "$KUBECTL_LOG"
+case "${1:-}:${2:-}" in
+  create:-f)
+    if [[ ${3:-} == - ]]; then
+      cat >/dev/null
+    fi
+    exit 0
+    ;;
+  create:configmap)
+    : > "$FROM_FILE_LOG"
+    for arg in "$@"; do
+      if [[ $arg == --from-file=* ]]; then
+        printf '%s\\n' "${arg#--from-file=}" >> "$FROM_FILE_LOG"
+      fi
+    done
+    printf '%s\\n' '{"metadata":{"labels":{}}}'
+    ;;
+  get:job)
+    if [[ " $* " == *" jsonpath="* ]]; then
+      printf 'job-uid\\n'
+      exit 0
+    fi
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+""",
+            )
+            j2 = bin_dir / "j2"
+            j2.write_text(
+                """#!/bin/bash
+set -euo pipefail
+printf '%s\\n' "$1" > "$J2_TEMPLATE_LOG"
+[[ $3 == -o ]]
+printf '%s\\n' 'kind: Job' > "$4"
+""",
+            )
+            python3 = bin_dir / "python3"
+            python3.write_text(
+                """#!/bin/bash
+set -euo pipefail
+[[ $1 == /ci/credentials/client.py && $2 == build_namespace ]]
+printf 'ci-build-test\\n'
+""",
+            )
+            for stub in (kubectl, j2, python3):
+                stub.chmod(0o755)
+
+            environment = os.environ.copy()
+            environment.update({
+                "GITHUB_ACTION_PATH": str(ROOT / ".github/actions/kernel-build-action"),
+                "KERNEL_BUILD_TEMPLATES_DIR": str(template_dir),
+                "KUBEVIRT_ACTION_DIR": str(action_dir),
+                "KERNEL_BUILDER_IMAGE": "registry.invalid/b@sha256:" + "a" * 64,
+                "GITHUB_OUTPUT": str(temporary / "github-output"),
+                "INPUT_KERNEL_TREE": "https://example.invalid/kernel.git",
+                "INPUT_KERNEL_REF": "test-ref",
+                "KUBECTL_LOG": str(temporary / "kubectl.log"),
+                "FROM_FILE_LOG": str(temporary / "from-file.log"),
+                "J2_TEMPLATE_LOG": str(temporary / "j2-template.log"),
+                "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+            })
+            for name in (
+                "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+                "http_proxy", "https_proxy", "no_proxy",
+            ):
+                environment.pop(name, None)
+
+            result = subprocess.run(
+                ["bash", str(ROOT / ".github/actions/kernel-build-action/entrypoint.sh"), "build"],
+                cwd=ROOT,
+                env=environment,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(
+                "kernel build Job was replaced",
+                result.stderr,
+                f"stdout={result.stdout!r} stderr={result.stderr!r}",
+            )
+            self.assertEqual(
+                (temporary / "j2-template.log").read_text().strip(),
+                str(template_dir / "kernel-build-job.yaml.j2"),
+            )
+            self.assertEqual(
+                (temporary / "from-file.log").read_text().splitlines(),
+                [
+                    str(template_dir / "kernel-build-job.sh"),
+                    str(template_dir / "build-kernel.sh"),
+                    str(template_dir / "get-base-kernel-artifacts.sh"),
+                    str(action_dir / "registry.sh"),
+                ],
+            )
+            calls = (temporary / "kubectl.log").read_text().splitlines()
+            self.assertTrue(any(call.startswith("create configmap ") for call in calls))
+            self.assertIn("-o json", calls[-1])
+            self.assertTrue(calls[-1].startswith("get job "))
+            used_paths = [
+                (temporary / "j2-template.log").read_text().strip(),
+                *(temporary / "from-file.log").read_text().splitlines(),
+            ]
+            self.assertFalse(any(path.startswith(str(ROOT / "playbooks")) for path in used_paths))
 
     def test_arc_runner_group_renders_without_changing_labels(self):
         values = self.rendered(

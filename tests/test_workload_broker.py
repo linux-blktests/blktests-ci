@@ -35,6 +35,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / "playbooks/roles/k8s-install-ci-workload-broker/templates"
 SOURCE = "gh-runner-test"
+CLIENT_SOURCE = "example-agents"
+CLIENT2_SOURCE = "other-agents"
 FIRST = "11111111-1111-1111-1111-111111111111"
 SECOND = "22222222-2222-2222-2222-222222222222"
 THIRD = "33333333-3333-3333-3333-333333333333"
@@ -312,6 +314,97 @@ class BrokerTests(unittest.TestCase):
         namespace = self.api.get("Namespace", name=SOURCE)
         self.assertNotIn(server.CLIENT, namespace["metadata"]["labels"])
         self.assertTrue(self.provision()["credential"]["status"]["token"].startswith("fixture-scoped-"))
+
+    def test_two_clients_receive_disjoint_sessions(self):
+        self.api.add_client(CLIENT_SOURCE, uid=THIRD, name="agent-a")
+        self.api.add_client(CLIENT2_SOURCE, uid=FOURTH, name="agent-b")
+        first = self.provision(THIRD)
+        second = self.provision(FOURTH)
+        self.assertNotEqual(first["vm_namespace"], second["vm_namespace"])
+        self.assertNotEqual(first["build_namespace"], second["build_namespace"])
+        for uid, namespace, session in (
+            (THIRD, CLIENT_SOURCE, first),
+            (FOURTH, CLIENT2_SOURCE, second),
+        ):
+            for key in ("vm_namespace", "build_namespace"):
+                binding = self.api.get("RoleBinding", session[key], "ci-workload")
+                self.assertEqual(binding["subjects"], [{
+                    "kind": "ServiceAccount", "name": "ci-job-" + uid,
+                    "namespace": server.identity_namespace(namespace),
+                }])
+                self.assertEqual(
+                    binding["metadata"]["labels"][server.SOURCE_NAMESPACE],
+                    namespace,
+                )
+            identity_namespace = server.identity_namespace(namespace)
+            account = self.api.get("ServiceAccount", identity_namespace, "ci-job-" + uid)
+            self.assertEqual(
+                {owner["name"] for owner in account["metadata"]["ownerReferences"]},
+                {session["vm_namespace"], session["build_namespace"]},
+            )
+
+        path = server.resource_path("Namespace", name=second["vm_namespace"])
+        self.api.objects[path]["metadata"].pop("labels")
+        with self.assertRaises(server.Denied):
+            self.broker.credentials(self.broker.authenticate(FOURTH))
+
+    def test_cleanup_revokes_one_client_and_keeps_the_other(self):
+        self.api.add_client(CLIENT_SOURCE, uid=THIRD, name="agent-a")
+        self.api.add_client(CLIENT2_SOURCE, uid=FOURTH, name="agent-b")
+        first = self.provision(THIRD)
+        second = self.provision(FOURTH)
+        self.api.objects[
+            server.resource_path("Namespace", name=CLIENT_SOURCE)
+        ]["metadata"]["labels"].pop(server.CLIENT)
+
+        self.broker.cleanup()
+
+        for namespace in (first["vm_namespace"], first["build_namespace"]):
+            with self.assertRaises(server.APIError):
+                self.api.get("Namespace", name=namespace)
+        first_identity = server.identity_namespace(CLIENT_SOURCE)
+        for kind in ("Secret", "ServiceAccount"):
+            with self.assertRaises(server.APIError):
+                self.api.get(kind, first_identity, "ci-job-" + THIRD)
+        for namespace in (second["vm_namespace"], second["build_namespace"]):
+            self.api.get("Namespace", name=namespace)
+        second_identity = server.identity_namespace(CLIENT2_SOURCE)
+        for kind in ("Secret", "ServiceAccount"):
+            self.api.get(kind, second_identity, "ci-job-" + FOURTH)
+        with self.assertRaises(server.Denied):
+            self.broker.authenticate(THIRD)
+        self.broker.credentials(self.broker.authenticate(FOURTH))
+
+    def test_client_log_query_cannot_cross_into_another_namespace(self):
+        self.api.add_client(CLIENT_SOURCE, uid=THIRD, name="agent-a")
+        self.api.add_client(CLIENT2_SOURCE, uid=FOURTH, name="agent-b")
+        first = self.provision(THIRD)
+        second = self.provision(FOURTH)
+        for uid, session in ((THIRD, first), (FOURTH, second)):
+            self.api.add({
+                "kind": "Pod", "metadata": {
+                    "name": "guest", "namespace": session["vm_namespace"],
+                    "labels": {server.OWNER: uid},
+                    "creationTimestamp": self.api.date(self.api.now),
+                },
+            })
+        identity = self.broker.authenticate(THIRD)
+        response = {"status": "success", "data": {"result": [{
+            "stream": {}, "values": [[str(self.api.now * 1_000_000_000), "own log"]],
+        }]}}
+        with patch.object(
+            self.broker.log_opener,
+            "open",
+            return_value=io.BytesIO(json.dumps(response).encode()),
+        ) as opened:
+            self.assertEqual(list(self.broker.logs(identity, "guest")), ["own log\n"])
+            query = parse_qs(urlsplit(opened.call_args.args[0]).query)["query"][0]
+            self.assertIn('namespace="' + first["vm_namespace"] + '"', query)
+            self.assertNotIn(second["vm_namespace"], query)
+
+        self.api.delete("Pod", first["vm_namespace"], "guest")
+        with self.assertRaises(server.Denied):
+            list(self.broker.logs(identity, "guest"))
 
     def test_cleanup_revokes_unlabeled_client_and_keeps_runner_session(self):
         self.provision(FIRST)

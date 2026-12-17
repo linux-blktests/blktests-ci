@@ -37,6 +37,8 @@ TEMPLATES = ROOT / "playbooks/roles/k8s-install-ci-workload-broker/templates"
 SOURCE = "gh-runner-test"
 FIRST = "11111111-1111-1111-1111-111111111111"
 SECOND = "22222222-2222-2222-2222-222222222222"
+THIRD = "33333333-3333-3333-3333-333333333333"
+FOURTH = "44444444-4444-4444-4444-444444444444"
 
 
 def load(name):
@@ -133,6 +135,39 @@ class MemoryAPI(server.Kubernetes):
                 },
             }}
 
+    def add_client(self, namespace, client_label="true", uid=THIRD, name="client-a",
+                   service_account="kubevirt-actions-runner"):
+        labels = {server.ACCEPTING: "true"}
+        if client_label is not None:
+            labels[server.CLIENT] = client_label
+        self.add({"kind": "Namespace", "metadata": {"name": namespace, "labels": labels}})
+        settings = {
+            "identity_namespace": server.identity_namespace(namespace),
+            "max_session_seconds": 86400,
+            "resources": render("workloads.yaml.j2"),
+        }
+        self.add({
+            "kind": "ConfigMap",
+            "metadata": {"name": "ci-workload-settings", "namespace": namespace},
+            "data": {"settings.json": json.dumps(settings)},
+        })
+        self.add({
+            "kind": "Pod",
+            "metadata": {
+                "name": name, "namespace": namespace, "uid": uid,
+                "creationTimestamp": self.date(self.now),
+            },
+            "spec": {"serviceAccountName": service_account},
+        })
+        self.claims[uid] = {"authenticated": True, "user": {
+            "username": f"system:serviceaccount:{namespace}:{service_account}",
+            "extra": {
+                "authentication.kubernetes.io/pod-uid": [uid],
+                "authentication.kubernetes.io/pod-name": [name],
+            },
+        }}
+        return uid
+
     @staticmethod
     def date(value):
         return datetime.fromtimestamp(value, timezone.utc).isoformat().replace("+00:00", "Z")
@@ -222,6 +257,95 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(first, self.provision())
         self.assertEqual(len(self.api.objects), count)
 
+    def test_labeled_client_gets_credentials(self):
+        uid = self.api.add_client("example-agents")
+        result = self.broker.credentials(self.broker.authenticate(uid))
+        self.assertEqual(result["vm_namespace"], "ci-vm-" + uid)
+        self.assertEqual(result["build_namespace"], "ci-build-" + uid)
+        self.assertTrue(result["credential"]["status"]["token"].startswith("fixture-scoped-"))
+
+    def test_unlabeled_client_is_denied_without_reading_its_pod(self):
+        namespace = "example-agents"
+        uid = self.api.add_client(namespace, client_label=None)
+        pod_path = server.resource_path("Pod", namespace, "client-a")
+        self.api.forbidden.add(pod_path)
+        before = copy.deepcopy(self.api.objects)
+        self.api.calls.clear()
+
+        with self.assertRaises(server.Denied):
+            self.broker.authenticate(uid)
+
+        self.assertFalse(any(method == "GET" and path == pod_path for method, path, _ in self.api.calls))
+        self.assertEqual(self.api.objects, before)
+
+    def test_false_client_label_is_denied(self):
+        uid = self.api.add_client("example-agents", client_label="false")
+        with self.assertRaises(server.Denied):
+            self.broker.authenticate(uid)
+
+    def test_reserved_namespaces_are_denied_even_when_labeled(self):
+        for namespace in ("default", "kube-system", "ci-foo"):
+            with self.subTest(namespace=namespace):
+                api = MemoryAPI()
+                uid = api.add_client(namespace)
+                broker = server.Broker(api, lambda: api.now)
+                api.calls.clear()
+
+                with self.assertRaises(server.Denied):
+                    broker.authenticate(uid)
+
+                self.assertEqual(
+                    [path for method, path, _ in api.calls if method == "GET"],
+                    [],
+                )
+
+    def test_other_service_account_in_labeled_client_is_denied(self):
+        uid = self.api.add_client("example-agents", service_account="other")
+        with self.assertRaises(server.Denied):
+            self.broker.authenticate(uid)
+        self.assertFalse(any(
+            method == "GET" and path.startswith("/api/v1/namespaces/example-agents/pods/")
+            for method, path, _ in self.api.calls
+        ))
+
+    def test_runner_namespace_is_accepted_without_client_label(self):
+        namespace = self.api.get("Namespace", name=SOURCE)
+        self.assertNotIn(server.CLIENT, namespace["metadata"]["labels"])
+        self.assertTrue(self.provision()["credential"]["status"]["token"].startswith("fixture-scoped-"))
+
+    def test_cleanup_revokes_unlabeled_client_and_keeps_runner_session(self):
+        self.provision(FIRST)
+        uid = self.api.add_client("example-agents")
+        self.provision(uid)
+        source_path = server.resource_path("Namespace", name="example-agents")
+        self.api.objects[source_path]["metadata"]["labels"].pop(server.CLIENT)
+        self.api.calls.clear()
+
+        self.broker.cleanup()
+
+        with self.assertRaises(server.APIError):
+            self.api.get("Namespace", name="ci-vm-" + uid)
+        self.api.get("Namespace", name="ci-vm-" + FIRST)
+        self.assertFalse(any(
+            method == "GET" and path.startswith("/api/v1/namespaces/example-agents/pods/")
+            for method, path, _ in self.api.calls
+        ))
+
+    def test_cleanup_revokes_unlabeled_client_without_pod_access(self):
+        namespace = "example-agents"
+        uid = self.api.add_client(namespace)
+        self.provision(uid)
+        self.api.objects[server.resource_path("Namespace", name=namespace)]["metadata"]["labels"].pop(server.CLIENT)
+        pod_path = server.resource_path("Pod", namespace, "client-a")
+        self.api.forbidden.add(pod_path)
+        self.api.calls.clear()
+
+        self.broker.cleanup()
+
+        with self.assertRaises(server.APIError):
+            self.api.get("Namespace", name="ci-vm-" + uid)
+        self.assertFalse(any(method == "GET" and path == pod_path for method, path, _ in self.api.calls))
+
     def test_invalid_and_unbound_credentials_do_not_provision(self):
         count = len(self.api.objects)
         for mutate in (
@@ -296,6 +420,14 @@ class BrokerTests(unittest.TestCase):
         self.broker.cleanup()
         with self.assertRaises(server.APIError):
             self.api.get("Namespace", name="ci-vm-" + FIRST)
+
+    def test_cleanup_skips_managed_namespaces_with_invalid_source_labels(self):
+        self.provision()
+        namespace = self.api.get("Namespace", name="ci-vm-" + FIRST)
+        namespace["metadata"]["labels"][server.SOURCE_NAMESPACE] = "bad..namespace"
+        self.api.add(namespace)
+        self.broker.cleanup()
+        self.api.get("Namespace", name="ci-vm-" + FIRST)
 
     def test_expired_jobs_cannot_renew_and_are_collected(self):
         self.provision()
@@ -394,6 +526,7 @@ class ClientAndTransportTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as error:
             self.opener.open(request, timeout=3)
         self.assertEqual(error.exception.code, 403)
+        error.exception.close()
 
     def test_bootstrap_and_exec_credentials_use_scoped_token(self):
         with patch.dict(os.environ, KUBERNETES_SERVICE_HOST="10.43.0.1"):
@@ -444,6 +577,7 @@ class ClientAndTransportTests(unittest.TestCase):
                 client.session()
         self.assertEqual(requested.call_count, 1)
         self.assertEqual(stderr.getvalue(), "")
+        error.close()
 
     def test_client_retries_http_503_until_deadline(self):
         client.DIRECTORY.mkdir()
@@ -466,6 +600,7 @@ class ClientAndTransportTests(unittest.TestCase):
         self.assertEqual(now[0], client.RETRY_SECONDS)
         self.assertIn("CI workload service request failed (HTTP 503).", stderr.getvalue())
         self.assertNotIn("secret", stderr.getvalue())
+        error.close()
 
     def test_client_cannot_select_another_workload(self):
         request = Request(
@@ -477,6 +612,7 @@ class ClientAndTransportTests(unittest.TestCase):
             self.opener.open(request, timeout=3)
         self.assertEqual(error.exception.code, 403)
         self.assertEqual(len(self.api.objects), before)
+        error.exception.close()
 
     def test_slow_tls_client_does_not_block_other_connections(self):
         stalled = socket.create_connection(("127.0.0.1", self.service.server_port), timeout=3)
@@ -490,6 +626,7 @@ class ClientAndTransportTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as error:
             self.opener.open(self.url + "/readyz", timeout=3)
         self.assertEqual(error.exception.code, 503)
+        error.exception.close()
         self.api.add({"kind": "Namespace", "metadata": {"name": "ci-system"}})
         with self.opener.open(self.url + "/readyz", timeout=3) as response:
             self.assertEqual(response.status, 200)
@@ -516,6 +653,7 @@ class DeploymentTests(unittest.TestCase):
     def rendered(self, path, proxy, **extra):
         environment = Environment(undefined=StrictUndefined)
         environment.filters["b64decode"] = lambda value: base64.b64decode(value).decode()
+        environment.filters["hash"] = lambda value, algorithm: hashlib.new(algorithm, value.encode()).hexdigest()
         context = dict(
             mitmproxy_enabled=proxy, runner_set_name="test", repo_name="test",
             github_config_url="https://github.com/example", github_config_secret="fixture",
@@ -533,6 +671,28 @@ class DeploymentTests(unittest.TestCase):
         for container in pod.get("containers", []) + pod.get("initContainers", []):
             for mount in container.get("volumeMounts", []):
                 self.assertIn(mount["name"], volume_names)
+
+    def broker_resources(self):
+        return self.rendered(
+            "playbooks/roles/k8s-install-ci-workload-broker/templates/deployment.yaml.j2",
+            False,
+            ci_api_ips=["10.0.0.1"],
+            ci_broker_tls={"resources": [{"data": {"tls.crt": "fixture certificate"}}]},
+        )
+
+    def test_broker_deployment_has_no_client_allowlist_environment(self):
+        deployment = next(item for item in self.broker_resources() if item["kind"] == "Deployment")
+        broker = deployment["spec"]["template"]["spec"]["containers"][0]
+        self.assertNotIn("env", broker)
+
+    def test_broker_network_policy_always_accepts_labeled_clients(self):
+        policy = next(item for item in self.broker_resources() if item["kind"] == "NetworkPolicy")
+        selectors = [
+            source["namespaceSelector"]["matchLabels"]
+            for rule in policy["spec"]["ingress"]
+            for source in rule["from"]
+        ]
+        self.assertIn({"ci.blktests.io/workload-client": "true"}, selectors)
 
     def test_arc_runner_group_renders_without_changing_labels(self):
         values = self.rendered(

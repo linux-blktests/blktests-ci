@@ -426,6 +426,136 @@ func TestBrokerAdmission(t *testing.T) {
 	}
 }
 
+func TestWorkloadClientLabelAdmission(t *testing.T) {
+	path := "playbooks/roles/k8s-install-ci-workload-broker/templates/broker-policy.yaml.j2"
+	var rules policy
+	if err := json.Unmarshal(render(t, path, "ci-workload-client-label"), &rules); err != nil {
+		t.Fatal(err)
+	}
+	programs := compilePolicy(t, rules)
+	const label = "ci.blktests.io/workload-client"
+	adminGroups := []any{"system:masters", "system:authenticated"}
+	controllerGroups := []any{
+		"system:serviceaccounts",
+		"system:serviceaccounts:kubevirt",
+		"system:authenticated",
+	}
+	namespace := func(name string, labels map[string]any) map[string]any {
+		metadata := map[string]any{"name": name, "labels": map[string]any{}}
+		if labels != nil {
+			metadata["labels"] = labels
+		}
+		return map[string]any{"kind": "Namespace", "metadata": metadata}
+	}
+	type testCase struct {
+		name        string
+		operation   string
+		subResource string
+		groups      []any
+		username    string
+		current     map[string]any
+		old         map[string]any
+		allowed     bool
+	}
+	cases := []testCase{
+		{
+			name: "admin adds label on update", operation: "UPDATE",
+			groups: adminGroups, username: "system:admin",
+			current: namespace("example-agents", map[string]any{label: "true"}),
+			old:     namespace("example-agents", nil), allowed: true,
+		},
+		{
+			name: "admin creates labeled namespace", operation: "CREATE",
+			groups: adminGroups, username: "system:admin",
+			current: namespace("example-agents", map[string]any{label: "true"}), allowed: true,
+		},
+		{
+			name: "controller cannot add label", operation: "UPDATE",
+			groups: controllerGroups, username: "system:serviceaccount:kubevirt:kubevirt-controller",
+			current: namespace("example-agents", map[string]any{label: "true"}),
+			old:     namespace("example-agents", nil), allowed: false,
+		},
+		{
+			name: "non-admin cannot change false to true", operation: "UPDATE",
+			groups: controllerGroups, username: "system:serviceaccount:kubevirt:kubevirt-controller",
+			current: namespace("example-agents", map[string]any{label: "true"}),
+			old:     namespace("example-agents", map[string]any{label: "false"}), allowed: false,
+		},
+		{
+			name: "non-admin cannot create labeled namespace", operation: "CREATE",
+			groups: controllerGroups, username: "system:serviceaccount:kubevirt:kubevirt-controller",
+			current: namespace("example-agents", map[string]any{label: "true"}), allowed: false,
+		},
+		{
+			name: "non-admin may remove label", operation: "UPDATE",
+			groups: controllerGroups, username: "system:serviceaccount:kubevirt:kubevirt-controller",
+			current: namespace("example-agents", nil),
+			old:     namespace("example-agents", map[string]any{label: "true"}), allowed: true,
+		},
+		{
+			name: "non-admin may edit other label without changing trust", operation: "UPDATE",
+			groups: controllerGroups, username: "system:serviceaccount:kubevirt:kubevirt-controller",
+			current: namespace("example-agents", map[string]any{label: "true", "example.test/key": "new"}),
+			old:     namespace("example-agents", map[string]any{label: "true", "example.test/key": "old"}),
+			allowed: true,
+		},
+		{
+			name: "broker creates unlabeled workload namespace", operation: "CREATE",
+			groups:   []any{"system:serviceaccounts", "system:serviceaccounts:ci-system", "system:authenticated"},
+			username: "system:serviceaccount:ci-system:workload-broker",
+			current:  namespace("ci-vm-"+runnerUID, nil), allowed: true,
+		},
+		{
+			name: "admin cannot label kube-system", operation: "CREATE",
+			groups: adminGroups, username: "system:admin",
+			current: namespace("kube-system", map[string]any{label: "true"}), allowed: false,
+		},
+		{
+			name: "admin cannot label default", operation: "CREATE",
+			groups: adminGroups, username: "system:admin",
+			current: namespace("default", map[string]any{label: "true"}), allowed: false,
+		},
+		{
+			name: "admin cannot label ci namespace", operation: "CREATE",
+			groups: adminGroups, username: "system:admin",
+			current: namespace("ci-foo", map[string]any{label: "true"}), allowed: false,
+		},
+		{
+			name: "admin may change other label on reserved namespace", operation: "UPDATE",
+			groups: adminGroups, username: "system:admin",
+			current: namespace("ci-foo", map[string]any{label: "true", "example.test/key": "new"}),
+			old:     namespace("ci-foo", map[string]any{label: "true", "example.test/key": "old"}),
+			allowed: true,
+		},
+		{
+			name: "non-admin cannot add label through status", operation: "UPDATE",
+			subResource: "status", groups: controllerGroups,
+			username: "system:serviceaccount:kubevirt:kubevirt-controller",
+			current:  namespace("example-agents", map[string]any{label: "true"}),
+			old:      namespace("example-agents", nil), allowed: false,
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			request := map[string]any{
+				"operation": test.operation,
+				"userInfo": map[string]any{
+					"username": test.username,
+					"groups":   test.groups,
+				},
+			}
+			if test.subResource != "" {
+				request["subResource"] = test.subResource
+			}
+			var old any
+			if test.old != nil {
+				old = test.old
+			}
+			checkPolicy(t, rules, programs, request, test.current, old, test.allowed)
+		})
+	}
+}
+
 func TestRunnerContainerAdmission(t *testing.T) {
 	path := "playbooks/roles/k8s-install-ci-workload-broker/templates/broker-policy.yaml.j2"
 	var rules policy

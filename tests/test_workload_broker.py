@@ -67,6 +67,34 @@ def render(name, **overrides):
     return [item for item in yaml.safe_load_all(template.render(**context)) if item]
 
 
+class BrokerAdmissionTemplateTests(unittest.TestCase):
+    def test_workload_client_label_guard_matches_namespace_changes(self):
+        items = render("broker-policy.yaml.j2")
+        policy = next(
+            item for item in items
+            if item["kind"] == "ValidatingAdmissionPolicy"
+            and item["metadata"]["name"] == "ci-workload-client-label"
+        )
+        binding = next(
+            item for item in items
+            if item["kind"] == "ValidatingAdmissionPolicyBinding"
+            and item["metadata"]["name"] == "ci-workload-client-label"
+        )
+
+        self.assertEqual(items[0]["metadata"]["name"], "ci-broker-boundary")
+        self.assertEqual(policy["spec"]["failurePolicy"], "Fail")
+        self.assertNotIn("matchConditions", policy["spec"])
+        self.assertEqual(policy["spec"]["matchConstraints"]["resourceRules"], [{
+            "apiGroups": [""],
+            "apiVersions": ["v1"],
+            "operations": ["CREATE", "UPDATE"],
+            "resources": ["namespaces", "namespaces/status", "namespaces/finalize"],
+        }])
+        self.assertEqual(binding["spec"]["policyName"], "ci-workload-client-label")
+        self.assertEqual(binding["spec"]["validationActions"], ["Deny"])
+        self.assertNotIn("matchResources", binding["spec"])
+
+
 class MemoryAPI(server.Kubernetes):
     """Kubernetes protocol fixture. TokenReview is the authentication authority."""
 

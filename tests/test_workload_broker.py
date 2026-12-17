@@ -1017,8 +1017,58 @@ class DeploymentTests(unittest.TestCase):
         )
         self.assertLess(mitmproxy, registration)
 
+    def test_workload_client_requires_kernel_builder_before_configmaps(self):
+        tasks = yaml.safe_load(
+            (ROOT / "playbooks/roles/k8s-install-ci-workload-broker/tasks/workload-client.yaml").read_text(),
+        )
+        cronjob = next(
+            index for index, task in enumerate(tasks)
+            if task.get("kubernetes.core.k8s_info", {}).get("kind") == "CronJob"
+            and task["kubernetes.core.k8s_info"].get("name") == "kernel-builder"
+        )
+        builder_assert = next(
+            index for index, task in enumerate(tasks)
+            if task.get("name") == "Require the kernel builder CronJob image"
+        )
+        registration = next(
+            index for index, task in enumerate(tasks)
+            if task.get("ansible.builtin.include_role", {}).get("tasks_from") == "client"
+        )
+        first_configmap = next(
+            index for index, task in enumerate(tasks)
+            if task.get("kubernetes.core.k8s", {}).get("definition", {}).get("kind") == "ConfigMap"
+        )
+        self.assertLess(cronjob, builder_assert)
+        self.assertLess(builder_assert, registration)
+        self.assertLess(builder_assert, first_configmap)
+        self.assertEqual(
+            tasks[cronjob]["kubernetes.core.k8s_info"],
+            {
+                "api_version": "batch/v1",
+                "kind": "CronJob",
+                "name": "kernel-builder",
+                "namespace": "gh-runner-kernel-builder",
+            },
+        )
+        assertion = " ".join(tasks[builder_assert]["ansible.builtin.assert"]["that"])
+        self.assertIn("resources | length == 1", assertion)
+        self.assertIn("@sha256:[0-9a-f]{64}$", assertion)
+
     def test_workload_client_registration_ships_no_action_code(self):
         task_file = ROOT / "playbooks/roles/k8s-install-ci-workload-broker/tasks/workload-client.yaml"
+        tasks = yaml.safe_load(task_file.read_text())
+        configmaps = {}
+        for task in tasks:
+            definition = task.get("kubernetes.core.k8s", {}).get("definition", {})
+            if definition.get("kind") == "ConfigMap":
+                name = definition.get("metadata", {}).get("name")
+                configmaps[name] = definition
+
+        self.assertEqual(set(configmaps), {"vm-verbs-build"})
+        self.assertEqual(
+            configmaps["vm-verbs-build"]["data"],
+            {"kernel-builder-image": "{{ ci_kernel_builder_image }}"},
+        )
         file_lookups = re.findall(r"lookup\('file',[^)]*\)", task_file.read_text())
         for forbidden in (
             ".github/actions/",

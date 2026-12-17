@@ -21,7 +21,8 @@ fail() {
 
 action_dir="${GITHUB_ACTION_PATH:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 repository_root="$(cd "${action_dir}/../../.." && pwd)"
-template_dir="${repository_root}/playbooks/roles/kernel-builder-k8s-job/templates"
+kubevirt_action_dir="${KUBEVIRT_ACTION_DIR:-${action_dir}/../kubevirt-action}"
+template_dir="${KERNEL_BUILD_TEMPLATES_DIR:-${repository_root}/playbooks/roles/kernel-builder-k8s-job/templates}"
 build_temp_dir=''
 
 cleanup_build_temp_dir() {
@@ -149,7 +150,7 @@ build() {
   [[ $deadline =~ ^[0-9]+$ && $deadline -gt 0 ]] || fail "KERNEL_BUILD_TIMEOUT_SECONDS must be a positive integer"
 
   local data_file job_file proxy_https proxy_http proxy_no runner_uid
-  runner_uid=$(bash "${action_dir}/../kubevirt-action/runner-identity.sh") ||
+  runner_uid=$(bash "${kubevirt_action_dir}/runner-identity.sh") ||
     fail "a pod-bound runner credential is required"
   build_temp_dir=$(mktemp -d)
   data_file="${build_temp_dir}/job-data.json"
@@ -197,7 +198,7 @@ build() {
     --from-file="${template_dir}/kernel-build-job.sh" \
     --from-file="${template_dir}/build-kernel.sh" \
     --from-file="${template_dir}/get-base-kernel-artifacts.sh" \
-    --from-file="${action_dir}/../kubevirt-action/registry.sh" \
+    --from-file="${kubevirt_action_dir}/registry.sh" \
     --dry-run=client -o json |
     jq --arg name "$job_name" --arg uid "$job_uid" --arg runner_uid "$runner_uid" \
       '.metadata.ownerReferences=[{apiVersion:"batch/v1",kind:"Job",name:$name,uid:$uid}]

@@ -6,6 +6,14 @@ kernel builds and one for VMs. It removes them when the pod ends. GitHub and
 GitLab runner pods use the same service. In the sketch, `U` is the runner pod's
 uid.
 
+The broker also accepts the `kubevirt-actions-runner` service account in
+namespaces labeled `ci.blktests.io/workload-client: "true"`, in addition to
+the `gh-runner-*` and `gl-runner-*` namespaces. Only cluster administrators in
+the `system:masters` group can add or change this label. The
+`ci-workload-client-label` admission policy enforces that boundary. A client
+namespace must be accepting workloads and have a registered
+`ci-workload-settings` ConfigMap.
+
 ```text
                            Kubernetes API (k3s)
                (2) TokenReview   (3) create objects   (4) TokenRequest

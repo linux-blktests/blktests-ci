@@ -1034,6 +1034,64 @@ KubeVirt adds its own memory overhead. Change
 GitLab job pods support at most four regular containers, including the build
 container and helper. Job containers run as uid/gid 1001.
 
+#### Workload clients outside GitHub and GitLab
+
+Pods in an existing namespace can get the same per-pod CI workload session as
+runner pods. To register one:
+
+1. Create the namespace and set Pod Security enforcement to `baseline` or
+   `restricted`.
+2. Make sure the workload service is current. If it predates labeled workload
+   clients, run `playbooks/update-ci-isolation.yaml` once from this checkout.
+   This installs the admission guard.
+3. Run `playbooks/setup-workload-client.yaml` and answer its prompts. You can
+   also supply the prompt values with `-e`:
+
+   ```sh
+   ansible-playbook -i k8s-inventory.yaml playbooks/setup-workload-client.yaml \
+     -e '{"workload_client_namespace":"example-agents",
+          "workload_client_vm_config_from":"gh-runner-example-vm",
+          "workload_client_host_devices":{"nvme-wdc-zn540":1},
+          "workload_client_max_session_seconds":3600}'
+   ```
+
+Registration labels the namespace
+`ci.blktests.io/workload-client: "true"`, which the broker trusts for client
+access. The `ci-workload-client-label` ValidatingAdmissionPolicy allows only
+the `system:masters` group to add or change this label, and prevents marking
+`default`, `kube-*` or `ci-*` namespaces. Removing the label is allowed and
+revokes the client's sessions.
+
+The playbook prints the required service account, broker init image and command,
+broker CA ConfigMap and mount path, credentials `emptyDir`, KUBECONFIG path,
+identity namespace, session duration and host-device quota. The client pod
+uses `serviceAccountName: kubevirt-actions-runner` with an automounted token.
+Its init container uses the printed broker image and runs
+`python3 /app/client.py init`. Mount one `emptyDir` at `/ci/credentials` in
+both containers. Mount `ci-workload-broker-ca` at `/etc/ci-broker` in both
+containers, and set `KUBECONFIG=/ci/credentials/config` in the client
+container.
+
+The host-device answer sets a per-session drive quota in the ResourceQuota
+of that session's VM namespace. All VMs in one session share the quota.
+Unlisted permitted devices get a quota of zero, so the client cannot request
+them.
+
+The broker creates each session's objects from the client namespace's
+`ci-workload-settings` ConfigMap, with the broker's own permissions. Whoever
+can change that ConfigMap controls the client's quota and session policy, so
+allow only cluster operators to write ConfigMaps or RoleBindings in a client
+namespace.
+
+The broker removes a session when its pod ends, when its configured lifetime
+expires, when `ci.blktests.io/accept-workloads=false` is set, or when the
+workload-client label is removed. Revocation runs about every 30 seconds.
+blktests-ci does not manage a NetworkPolicy for client namespaces, and
+`redeploy.py` does not pause clients. Before a full redeploy, set
+`ci.blktests.io/accept-workloads=false`. Rerun
+`playbooks/setup-workload-client.yaml` with the same answers after the redeploy
+to restore the client.
+
 ### Network isolation and shared ConfigMaps
 
 Runner and workload namespaces use network policies. They allow DNS and public

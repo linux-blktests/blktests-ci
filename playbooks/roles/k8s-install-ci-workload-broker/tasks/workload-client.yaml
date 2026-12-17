@@ -141,3 +141,4 @@
       identity_namespace: "{{ ci_workload_settings.identity_namespace }}"
       max_session_seconds: "{{ ci_workload_settings.max_session_seconds }}"
       host_device_quota: "{{ ci_client_host_device_quota }}"
+      run_step: "bash <blktests-ci checkout>/.github/actions/kubevirt-action/entrypoint.sh <step> from a writable working directory"

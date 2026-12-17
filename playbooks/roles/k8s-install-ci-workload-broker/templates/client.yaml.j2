@@ -4,10 +4,15 @@ kind: Namespace
 metadata:
   name: {{ ci_runner_namespace | tojson }}
   labels:
+{% if ci_client_kind | default('runner') == 'agent' %}
+    ci.blktests.io/workload-client: "true"
+    ci.blktests.io/accept-workloads: "true"
+{% else %}
     ci.blktests.io/runner-set: "true"
     ci.blktests.io/accept-workloads: "true"
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/enforce-version: latest
+{% endif %}
 ---
 apiVersion: v1
 kind: Namespace

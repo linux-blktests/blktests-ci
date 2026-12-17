@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Copyright (c) 2026 Western Digital Corporation or its affiliates.
+
+- name: "Register workload clients outside runner sets"
+  hosts: localhost
+  gather_facts: no
+  environment:
+    KUBECONFIG: "{{ kubeconfig | default('~/.kube/config', true) | expanduser }}"
+    K8S_AUTH_KUBECONFIG: "{{ kubeconfig | default('~/.kube/config', true) | expanduser }}"
+  vars_prompt:
+    - name: workload_client_namespace
+      prompt: Existing namespace of the workload client
+      private: false
+    - name: workload_client_vm_config_from
+      prompt: Runner VM namespace whose disable-hostdev-rom and prepare-nvme-devices ConfigMaps the client's VMs use
+      private: false
+    - name: workload_client_host_devices
+      prompt: "Per-session drive quota: a JSON object such as {\"nvme-wdc-zn540\": 1}, or empty for none"
+      default: ""
+      private: false
+    - name: workload_client_max_session_seconds
+      prompt: "Session lifetime in seconds, 600 to 172800 (empty: ci_workload_max_session_seconds)"
+      default: ""
+      private: false
+  tasks:
+    - include_vars: ../variables.yaml
+
+    - name: "Build one workload client configuration"
+      ansible.builtin.set_fact:
+        ci_workload_client:
+          namespace: "{{ workload_client_namespace | trim }}"
+          vm_config_from: "{{ workload_client_vm_config_from | trim }}"
+          host_devices: >-
+            {{
+              workload_client_host_devices
+              if workload_client_host_devices is mapping
+              else (
+                {} if (workload_client_host_devices | trim) == ''
+                else (workload_client_host_devices | trim)
+              )
+            }}
+          max_session_seconds: >-
+            {{
+              (ci_workload_max_session_seconds | int)
+              if (workload_client_max_session_seconds | trim) == ''
+              else (
+                (workload_client_max_session_seconds | trim | int)
+                if (workload_client_max_session_seconds | trim) is match('^[0-9]+$')
+                else (workload_client_max_session_seconds | trim)
+              )
+            }}
+
+    - name: "Parse workload client host-device JSON"
+      block:
+        - name: "Convert a JSON host-device mapping"
+          ansible.builtin.set_fact:
+            ci_workload_client: >-
+              {{
+                ci_workload_client | combine({
+                  'host_devices': ci_workload_client.host_devices | from_json
+                })
+              }}
+      rescue:
+        - name: "Keep invalid host-device input for validation"
+          ansible.builtin.set_fact:
+            ci_workload_client: >-
+              {{
+                ci_workload_client | combine({
+                  'host_devices': workload_client_host_devices | trim
+                })
+              }}
+      when:
+        - ci_workload_client.host_devices is string
+        - ci_workload_client.host_devices.startswith('{')
+
+    - name: "Validate workload client configuration"
+      ansible.builtin.include_role:
+        name: k8s-install-ci-workload-broker
+        tasks_from: validate-workload-client
+
+    - name: "Register the workload client"
+      ansible.builtin.include_role:
+        name: k8s-install-ci-workload-broker
+        tasks_from: workload-client

@@ -27,7 +27,7 @@
 - name: "Read shared VM configuration"
   kubernetes.core.k8s_info:
     kind: ConfigMap
-    namespace: "{{ ci_runner_namespace }}-vm"
+    namespace: "{{ ci_vm_config_namespace | default(ci_runner_namespace ~ '-vm') }}"
   register: ci_all_vm_configmaps
 
 - ansible.builtin.set_fact:
@@ -46,8 +46,8 @@
   ansible.builtin.set_fact:
     ci_workload_settings:
       identity_namespace: "{{ ci_identity_namespace }}"
-      max_session_seconds: "{{ ci_workload_max_session_seconds | int }}"
-      resources: "{{ lookup('template', role_path + '/templates/workloads.yaml.j2') | from_yaml_all | select('mapping') | list }}"
+      max_session_seconds: "{{ ci_client_max_session_seconds | default(ci_workload_max_session_seconds) | int }}"
+      resources: "{{ lookup('template', role_path + '/templates/workloads.yaml.j2', template_vars={'ci_client_host_device_quota': ci_client_host_device_quota | default({})}) | from_yaml_all | select('mapping') | list }}"
 
 - name: "Register the runner namespace with the workload service"
   kubernetes.core.k8s:
@@ -65,6 +65,7 @@
     - {name: kubevirt-actions-runner, namespace: "{{ ci_runner_namespace }}-vm"}
     - {name: kernel-build, namespace: "{{ ci_runner_namespace }}-build"}
     - {name: kubevirt-actions-runner, namespace: "{{ ci_runner_namespace }}"}
+  when: (ci_client_kind | default('runner')) == 'runner'
 
 - name: "Revoke legacy node visibility"
   kubernetes.core.k8s:
@@ -73,8 +74,9 @@
     kind: ClusterRoleBinding
     name: "{{ item }}"
   loop:
-    - "kubevirt-actions-runner-node-reader-{{ runner_set_name }}"
-    - "kubevirt-actions-runner-node-reader-gl-{{ runner_set_name }}"
+    - "kubevirt-actions-runner-node-reader-{{ runner_set_name | default('') }}"
+    - "kubevirt-actions-runner-node-reader-gl-{{ runner_set_name | default('') }}"
+  when: (ci_client_kind | default('runner')) == 'runner'
 
 - name: "Remove legacy shared workload roles"
   kubernetes.core.k8s:
@@ -87,6 +89,7 @@
     - {name: kubevirt-actions-runner, namespace: "{{ ci_runner_namespace }}-vm"}
     - {name: kernel-build, namespace: "{{ ci_runner_namespace }}-build"}
     - {name: kubevirt-actions-runner, namespace: "{{ ci_runner_namespace }}"}
+  when: (ci_client_kind | default('runner')) == 'runner'
 
 - name: "Apply the runner network policy"
   kubernetes.core.k8s:
@@ -101,3 +104,4 @@
     netpol_allow_broker: true
     netpol_allow_ingress_from_kubevirt: false
     k8s_api_ips: "{{ ci_api_ips }}"
+  when: (ci_client_kind | default('runner')) == 'runner'

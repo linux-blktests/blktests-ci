@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+- name: "Validate workload client configuration"
+  ansible.builtin.assert:
+    that:
+      - ci_workload_client is defined
+      - ci_workload_client is mapping
+      - ci_workload_client.namespace is defined
+      - ci_workload_client.namespace is string
+      - ci_workload_client.namespace | length <= 63
+      - ci_workload_client.namespace is match('^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$')
+      - ci_workload_client.namespace != 'default'
+      - not ci_workload_client.namespace.startswith('kube-')
+      - not ci_workload_client.namespace.startswith('ci-')
+      - ci_workload_client.vm_config_from is defined
+      - ci_workload_client.vm_config_from is string
+      - ci_workload_client.vm_config_from | length <= 63
+      - ci_workload_client.vm_config_from is match('^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$')
+      - ci_workload_client.host_devices is mapping
+      - >-
+        (ci_workload_client.host_devices | dict2items | map(attribute='key') | select('string')
+        | select('match', '^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$') | list | length)
+        == (ci_workload_client.host_devices | length)
+      - >-
+        (ci_workload_client.host_devices | dict2items | map(attribute='value') | select('integer') | list | length)
+        == (ci_workload_client.host_devices | length)
+      - >-
+        ci_workload_client.host_devices | length == 0 or
+        ci_workload_client.host_devices.values() | min >= 0
+      - >-
+        ci_workload_client.max_session_seconds is integer
+        and ci_workload_client.max_session_seconds >= 600
+        and ci_workload_client.max_session_seconds <= 172800
+    fail_msg: "Invalid workload client '{{ ci_workload_client.namespace | default(ci_workload_client | default('undefined')) }}'."

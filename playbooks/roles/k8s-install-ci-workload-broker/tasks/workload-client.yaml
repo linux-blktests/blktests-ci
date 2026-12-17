@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+- name: "Read the workload client namespace"
+  kubernetes.core.k8s_info:
+    kind: Namespace
+    name: "{{ ci_workload_client.namespace }}"
+  register: ci_workload_client_namespace
+
+- name: "Require the client namespace to enforce baseline or restricted Pod Security"
+  ansible.builtin.assert:
+    that:
+      - ci_workload_client_namespace.resources | length == 1
+      - ci_workload_client_namespace.resources[0].metadata.labels is defined
+      - ci_workload_client_namespace.resources[0].metadata.labels['pod-security.kubernetes.io/enforce'] | default('') in ['baseline', 'restricted']
+    fail_msg: "Client namespace '{{ ci_workload_client.namespace }}' must exist and enforce Pod Security baseline or restricted."
+
+- name: "Read the workload client label admission policy"
+  kubernetes.core.k8s_info:
+    api_version: admissionregistration.k8s.io/v1
+    kind: ValidatingAdmissionPolicy
+    name: ci-workload-client-label
+  register: ci_workload_client_label_policy
+
+- name: "Read the workload client label admission policy binding"
+  kubernetes.core.k8s_info:
+    api_version: admissionregistration.k8s.io/v1
+    kind: ValidatingAdmissionPolicyBinding
+    name: ci-workload-client-label
+  register: ci_workload_client_label_binding
+
+- name: "Require labeled workload client admission"
+  ansible.builtin.assert:
+    that:
+      - ci_workload_client_label_policy.resources | length == 1
+      - ci_workload_client_label_binding.resources | length == 1
+    fail_msg: "The workload service on this cluster predates labeled workload clients. Run playbooks/update-ci-isolation.yaml from this checkout first."
+
+- name: "Read the client's shared VM configuration"
+  kubernetes.core.k8s_info:
+    kind: ConfigMap
+    namespace: "{{ ci_workload_client.vm_config_from }}"
+  register: ci_workload_client_vm_configmaps
+
+- name: "Require the client's VM configuration ConfigMaps"
+  ansible.builtin.assert:
+    that:
+      - >-
+        ['disable-hostdev-rom', 'prepare-nvme-devices']
+        | difference(ci_workload_client_vm_configmaps.resources | map(attribute='metadata.name') | list)
+        | length == 0
+    fail_msg: "Client '{{ ci_workload_client.namespace }}' vm_config_from '{{ ci_workload_client.vm_config_from }}' must contain disable-hostdev-rom and prepare-nvme-devices."
+
+- name: "Read permitted KubeVirt host devices"
+  kubernetes.core.k8s_info:
+    api_version: kubevirt.io/v1
+    kind: KubeVirt
+    name: kubevirt
+    namespace: kubevirt
+  register: ci_workload_client_kubevirt
+
+- name: "Require the KubeVirt configuration"
+  ansible.builtin.assert:
+    that:
+      - ci_workload_client_kubevirt.resources | length == 1
+    fail_msg: "KubeVirt configuration is required to register client '{{ ci_workload_client.namespace }}'."
+
+- name: "Collect permitted KubeVirt host device resources"
+  ansible.builtin.set_fact:
+    ci_client_permitted_host_device_resources: "{{ ci_workload_client_kubevirt.resources[0].spec.configuration.permittedHostDevices.pciHostDevices | default([]) | map(attribute='resourceName') | unique | list }}"
+
+- name: "Check that requested client host devices are permitted"
+  ansible.builtin.assert:
+    that:
+      - "('devices.kubevirt.io/' ~ item.key) in ci_client_permitted_host_device_resources"
+    fail_msg: "Client '{{ ci_workload_client.namespace }}' requests unpermitted host device '{{ item.key }}'."
+  loop: "{{ ci_workload_client.host_devices | default({}) | dict2items }}"
+  loop_control:
+    label: "{{ ci_workload_client.namespace }}:{{ item.key }}"
+
+- name: "Initialize the client's host device quota"
+  ansible.builtin.set_fact:
+    ci_client_host_device_quota: {}
+
+- name: "Set quota for every permitted host device"
+  ansible.builtin.set_fact:
+    ci_client_host_device_quota: "{{ ci_client_host_device_quota | combine({item: (ci_workload_client.host_devices | default({})).get(item | regex_replace('^devices.kubevirt.io/', ''), 0)}) }}"
+  loop: "{{ ci_client_permitted_host_device_resources }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: "Check if mitmproxy is deployed in the cluster"
+  kubernetes.core.k8s_info:
+    kind: ConfigMap
+    name: mitmproxy-ca-cert
+    namespace: mitmproxy
+  register: mitmproxy_ca_configmap
+
+- name: "Set mitmproxy_enabled fact"
+  ansible.builtin.set_fact:
+    mitmproxy_enabled: "{{ mitmproxy_ca_configmap.resources | length > 0 }}"
+
+- name: "Create the workload client service account"
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: kubevirt-actions-runner
+        namespace: "{{ ci_workload_client.namespace }}"
+      automountServiceAccountToken: true
+
+- name: "Install the client workload policy"
+  kubernetes.core.k8s:
+    state: present
+    template: "{{ playbook_dir }}/roles/k8s-install-kubevirt-actions-runner-controller/templates/ci-workload-policy.yaml.j2"
+  vars:
+    runner_namespace: "{{ ci_workload_client.namespace }}"
+    runner_identity_namespace: "ci-identities-{{ (ci_workload_client.namespace | hash('sha256'))[:32] }}"
+
+- name: "Register the workload client with the broker"
+  ansible.builtin.include_role:
+    name: k8s-install-ci-workload-broker
+    tasks_from: client
+  vars:
+    ci_runner_namespace: "{{ ci_workload_client.namespace }}"
+    ci_client_kind: agent
+    ci_vm_config_namespace: "{{ ci_workload_client.vm_config_from }}"
+    ci_client_max_session_seconds: "{{ ci_workload_client.max_session_seconds | default(ci_workload_max_session_seconds) }}"
+
+- name: "Print the client pod bootstrap settings"
+  ansible.builtin.debug:
+    msg:
+      service_account: kubevirt-actions-runner
+      init_container_image: "{{ ci_broker_image }}"
+      init_container_command: ["python3", "/app/client.py", "init"]
+      broker_ca_configmap:
+        name: ci-workload-broker-ca
+        mount_path: /etc/ci-broker
+      credentials_empty_dir: /ci/credentials
+      kubeconfig: /ci/credentials/config
+      identity_namespace: "{{ ci_workload_settings.identity_namespace }}"
+      max_session_seconds: "{{ ci_workload_settings.max_session_seconds }}"
+      host_device_quota: "{{ ci_client_host_device_quota }}"

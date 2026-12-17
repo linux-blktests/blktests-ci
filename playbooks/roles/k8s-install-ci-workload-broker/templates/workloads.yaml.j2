@@ -41,6 +41,9 @@ spec:
     pods: "{{ (ci_vm_max_instances | int) * 2 }}"
     count/pods: "{{ (ci_vm_max_instances | int) * 4 }}"
     count/configmaps: "{{ (ci_vm_max_instances | int) * 10 }}"
+{% for resource_name, count in (ci_client_host_device_quota | default({}) | dictsort) %}
+    requests.{{ resource_name }}: "{{ count }}"
+{% endfor %}
 {% endif %}
 ---
 apiVersion: networking.k8s.io/v1

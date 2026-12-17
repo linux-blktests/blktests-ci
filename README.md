@@ -1068,8 +1068,9 @@ revokes the client's sessions.
 
 The playbook prints the required service account, broker init image and command,
 broker CA ConfigMap and mount path, credentials `emptyDir`, KUBECONFIG path,
-identity namespace, session duration, host-device quota and build settings. The client pod uses `serviceAccountName: kubevirt-actions-runner` with an automounted token.
-Its init container uses the printed broker image and runs
+identity namespace, session duration, host-device quota and build settings.
+The client pod uses `serviceAccountName: kubevirt-actions-runner` with an
+automounted token. Its init container uses the printed broker image and runs
 `python3 /app/client.py init`. Mount one `emptyDir` at `/ci/credentials` in
 both containers. Mount `ci-workload-broker-ca` at `/etc/ci-broker` in both
 containers, and set `KUBECONFIG=/ci/credentials/config` in the client

@@ -97,3 +97,46 @@ metadata:
 spec:
   policyName: ci-runner-container-count
   validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ci-workload-client-label
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["namespaces", "namespaces/status", "namespaces/finalize"]
+  variables:
+    - name: value
+      expression: >-
+        has(object.metadata.labels) &&
+        'ci.blktests.io/workload-client' in object.metadata.labels
+        ? object.metadata.labels['ci.blktests.io/workload-client'] : ''
+    - name: previous
+      expression: >-
+        oldObject != null && has(oldObject.metadata.labels) &&
+        'ci.blktests.io/workload-client' in oldObject.metadata.labels
+        ? oldObject.metadata.labels['ci.blktests.io/workload-client'] : ''
+  validations:
+    - expression: >-
+        variables.value == '' || variables.value == variables.previous ||
+        'system:masters' in request.userInfo.groups
+      message: "Only cluster administrators may mark a namespace as a workload client."
+    - expression: >-
+        variables.value == '' || variables.value == variables.previous ||
+        !(object.metadata.name == 'default' ||
+        object.metadata.name.startsWith('kube-') ||
+        object.metadata.name.startsWith('ci-'))
+      message: "Workload clients may not use the default, kube-* or ci-* namespaces."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ci-workload-client-label
+spec:
+  policyName: ci-workload-client-label
+  validationActions: ["Deny"]

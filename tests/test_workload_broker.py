@@ -787,6 +787,234 @@ class DeploymentTests(unittest.TestCase):
         ]
         self.assertIn({"ci.blktests.io/workload-client": "true"}, selectors)
 
+    def test_setup_workload_client_prompts_for_one_client(self):
+        play = yaml.safe_load((ROOT / "playbooks/setup-workload-client.yaml").read_text())[0]
+        prompts = {item["name"]: item for item in play["vars_prompt"]}
+        self.assertEqual(set(prompts), {
+            "workload_client_namespace",
+            "workload_client_vm_config_from",
+            "workload_client_host_devices",
+            "workload_client_max_session_seconds",
+        })
+        self.assertEqual(prompts["workload_client_namespace"]["prompt"], "Existing namespace of the workload client")
+        self.assertEqual(
+            prompts["workload_client_vm_config_from"]["prompt"],
+            "Runner VM namespace whose disable-hostdev-rom and prepare-nvme-devices ConfigMaps the client's VMs use",
+        )
+        self.assertEqual(prompts["workload_client_host_devices"]["default"], "")
+        self.assertEqual(prompts["workload_client_max_session_seconds"]["default"], "")
+        self.assertTrue(all(item["private"] is False for item in prompts.values()))
+
+        tasks = play["tasks"]
+        self.assertEqual(tasks[0]["include_vars"], "../variables.yaml")
+        client_task = next(
+            task for task in tasks
+            if "ci_workload_client" in task.get("ansible.builtin.set_fact", {})
+        )
+        self.assertEqual(set(client_task["ansible.builtin.set_fact"]["ci_workload_client"]), {
+            "namespace", "vm_config_from", "host_devices", "max_session_seconds",
+        })
+        parse_task = next(task for task in tasks if task.get("name") == "Parse workload client host-device JSON")
+        self.assertIn("from_json", str(parse_task))
+        self.assertIn("rescue", parse_task)
+        includes = [
+            task.get("ansible.builtin.include_role", {})
+            for task in tasks
+            if "ansible.builtin.include_role" in task
+        ]
+        self.assertIn("validate-workload-client", [item.get("tasks_from") for item in includes])
+        workload = next(item for item in includes if item.get("tasks_from") == "workload-client")
+        self.assertNotIn("loop", workload)
+        self.assertNotIn("ci_workload_clients", (ROOT / "playbooks/setup-workload-client.yaml").read_text())
+
+    def test_single_client_validator_checks_entry_rules_without_a_list(self):
+        path = ROOT / "playbooks/roles/k8s-install-ci-workload-broker/tasks/validate-workload-client.yaml"
+        tasks = yaml.safe_load(path.read_text())
+        self.assertEqual(len(tasks), 1)
+        self.assertNotIn("loop", tasks[0])
+        checks = tasks[0]["ansible.builtin.assert"]["that"]
+        for expected in (
+            "ci_workload_client is mapping",
+            "ci_workload_client.namespace is string",
+            "ci_workload_client.namespace != 'default'",
+            "ci_workload_client.vm_config_from is string",
+            "ci_workload_client.host_devices is mapping",
+            "ci_workload_client.max_session_seconds is integer",
+        ):
+            self.assertTrue(any(expected in check for check in checks), expected)
+        self.assertNotIn("ci_workload_clients", path.read_text())
+
+    def test_workload_client_requires_label_guard_before_mutations(self):
+        path = ROOT / "playbooks/roles/k8s-install-ci-workload-broker/tasks/workload-client.yaml"
+        text = path.read_text()
+        tasks = yaml.safe_load(text)
+        pod_security = next(
+            index for index, task in enumerate(tasks)
+            if task.get("name") == "Require the client namespace to enforce baseline or restricted Pod Security"
+        )
+        policy = next(
+            index for index, task in enumerate(tasks)
+            if task.get("name") == "Read the workload client label admission policy"
+        )
+        binding = next(
+            index for index, task in enumerate(tasks)
+            if task.get("name") == "Read the workload client label admission policy binding"
+        )
+        guard = next(
+            index for index, task in enumerate(tasks)
+            if task.get("name") == "Require labeled workload client admission"
+        )
+        self.assertLess(pod_security, policy)
+        self.assertLess(policy, binding)
+        self.assertLess(binding, guard)
+        self.assertEqual(
+            tasks[guard]["ansible.builtin.assert"]["fail_msg"],
+            "The workload service on this cluster predates labeled workload clients. Run playbooks/update-ci-isolation.yaml from this checkout first.",
+        )
+        self.assertEqual(
+            tasks[policy]["kubernetes.core.k8s_info"]["api_version"],
+            "admissionregistration.k8s.io/v1",
+        )
+        self.assertEqual(
+            tasks[binding]["kubernetes.core.k8s_info"]["kind"],
+            "ValidatingAdmissionPolicyBinding",
+        )
+        mutations = [
+            index for index, task in enumerate(tasks)
+            if task.get("kubernetes.core.k8s", {}).get("state") == "present"
+            or "ansible.builtin.include_role" in task
+        ]
+        self.assertTrue(mutations)
+        self.assertTrue(all(guard < index for index in mutations))
+        self.assertNotIn("CI_WORKLOAD_CLIENT_NAMESPACES", text)
+
+    def test_workload_vm_quota_contains_client_host_device_counts(self):
+        quota = {
+            "devices.kubevirt.io/nvme-wdc-zn540": 2,
+            "devices.kubevirt.io/nvme-wdc-sn640": 0,
+        }
+        resources = render("workloads.yaml.j2", ci_client_host_device_quota=quota)
+        quotas = {
+            item["metadata"]["namespace"]: item["spec"]["hard"]
+            for item in resources if item["kind"] == "ResourceQuota"
+        }
+        baseline = {
+            item["metadata"]["namespace"]: item["spec"]["hard"]
+            for item in render("workloads.yaml.j2") if item["kind"] == "ResourceQuota"
+        }
+        self.assertEqual(quotas["$VM_NAMESPACE"]["requests.devices.kubevirt.io/nvme-wdc-zn540"], "2")
+        self.assertEqual(quotas["$VM_NAMESPACE"]["requests.devices.kubevirt.io/nvme-wdc-sn640"], "0")
+        self.assertEqual(quotas["$BUILD_NAMESPACE"], baseline["$BUILD_NAMESPACE"])
+
+    def test_vm_quota_has_no_host_device_requests_by_default(self):
+        resources = render("workloads.yaml.j2")
+        quota = next(
+            item["spec"]["hard"] for item in resources
+            if item["kind"] == "ResourceQuota" and item["metadata"]["namespace"] == "$VM_NAMESPACE"
+        )
+        self.assertFalse(any(key.startswith("requests.") for key in quota))
+
+    def test_default_client_namespace_keeps_runner_labels(self):
+        identity = server.identity_namespace(SOURCE)
+        resources = self.rendered(
+            "playbooks/roles/k8s-install-ci-workload-broker/templates/client.yaml.j2",
+            False,
+            ci_runner_namespace=SOURCE,
+            ci_identity_namespace=identity,
+            ci_workload_settings={
+                "identity_namespace": identity,
+                "max_session_seconds": 86400,
+                "resources": render("workloads.yaml.j2"),
+            },
+            ci_broker_tls={"resources": [{
+                "data": {"tls.crt": base64.b64encode(b"fixture certificate").decode()},
+            }]},
+        )
+        namespace = next(
+            item for item in resources
+            if item["kind"] == "Namespace" and item["metadata"]["name"] == SOURCE
+        )
+        self.assertEqual(namespace["metadata"]["labels"], {
+            "ci.blktests.io/runner-set": "true",
+            "ci.blktests.io/accept-workloads": "true",
+            "pod-security.kubernetes.io/enforce": "restricted",
+            "pod-security.kubernetes.io/enforce-version": "latest",
+        })
+
+    def test_agent_namespace_has_only_the_client_labels(self):
+        identity = server.identity_namespace("example-agents")
+        resources = self.rendered(
+            "playbooks/roles/k8s-install-ci-workload-broker/templates/client.yaml.j2",
+            False,
+            ci_client_kind="agent",
+            ci_runner_namespace="example-agents",
+            ci_identity_namespace=identity,
+            ci_workload_settings={
+                "identity_namespace": identity,
+                "max_session_seconds": 86400,
+                "resources": render("workloads.yaml.j2"),
+            },
+            ci_broker_tls={"resources": [{
+                "data": {"tls.crt": base64.b64encode(b"fixture certificate").decode()},
+            }]},
+        )
+        namespace = next(
+            item for item in resources
+            if item["kind"] == "Namespace" and item["metadata"]["name"] == "example-agents"
+        )
+        self.assertEqual(namespace["metadata"]["labels"], {
+            "ci.blktests.io/workload-client": "true",
+            "ci.blktests.io/accept-workloads": "true",
+        })
+
+    def test_client_registration_skips_runner_only_tasks(self):
+        tasks = yaml.safe_load(
+            (ROOT / "playbooks/roles/k8s-install-ci-workload-broker/tasks/client.yaml").read_text(),
+        )
+        for name in (
+            "Revoke legacy shared workload bindings",
+            "Revoke legacy node visibility",
+            "Remove legacy shared workload roles",
+            "Apply the runner network policy",
+        ):
+            task = next(item for item in tasks if item.get("name") == name)
+            self.assertIn("ci_client_kind", str(task["when"]))
+
+    def test_workload_client_policy_uses_its_hashed_identity_namespace(self):
+        tasks = yaml.safe_load(
+            (ROOT / "playbooks/roles/k8s-install-ci-workload-broker/tasks/workload-client.yaml").read_text(),
+        )
+        task = next(item for item in tasks if item.get("name") == "Install the client workload policy")
+        environment = Environment(undefined=StrictUndefined)
+        environment.filters["hash"] = lambda value, algorithm: hashlib.new(
+            algorithm, value.encode(),
+        ).hexdigest()
+        resolved = {
+            key: environment.from_string(value).render(
+                ci_workload_client={"namespace": "example-agents"},
+            )
+            for key, value in task["vars"].items()
+        }
+        self.assertEqual(resolved["runner_namespace"], "example-agents")
+        self.assertEqual(
+            resolved["runner_identity_namespace"],
+            server.identity_namespace("example-agents"),
+        )
+
+    def test_workload_client_sets_mitmproxy_before_registration(self):
+        tasks = yaml.safe_load(
+            (ROOT / "playbooks/roles/k8s-install-ci-workload-broker/tasks/workload-client.yaml").read_text(),
+        )
+        mitmproxy = next(
+            index for index, task in enumerate(tasks)
+            if task.get("name") == "Set mitmproxy_enabled fact"
+        )
+        registration = next(
+            index for index, task in enumerate(tasks)
+            if task.get("ansible.builtin.include_role", {}).get("tasks_from") == "client"
+        )
+        self.assertLess(mitmproxy, registration)
+
     def test_arc_runner_group_renders_without_changing_labels(self):
         values = self.rendered(
             "playbooks/roles/k8s-install-kubevirt-actions-runner-controller/templates/arc-vm-scale-set-values.yaml.j2",

@@ -80,6 +80,11 @@ spec:
             matchLabels:
               ci.blktests.io/runner-set: "true"
       ports: [{protocol: TCP, port: 8443}]
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              ci.blktests.io/workload-client: "true"
+      ports: [{protocol: TCP, port: 8443}]
   egress:
     - to:
         - namespaceSelector:

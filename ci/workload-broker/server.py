@@ -28,9 +28,15 @@ SOURCE_NAMESPACE = PREFIX + "source-namespace"
 SOURCE_POD = PREFIX + "source-pod"
 REVISION = PREFIX + "policy-revision"
 ACCEPTING = PREFIX + "accept-workloads"
+CLIENT = PREFIX + "workload-client"
 UID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 NAME = re.compile(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?")
-RUNNER = re.compile(r"system:serviceaccount:((?:gh|gl)-runner-[a-z0-9-]+):kubevirt-actions-runner")
+DNS_LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?")
+SERVICE_ACCOUNT = re.compile(
+    r"system:serviceaccount:([a-z0-9](?:[-a-z0-9]*[a-z0-9])?):kubevirt-actions-runner",
+)
+RUNNER_NAMESPACE = re.compile(r"(?:gh|gl)-runner-[a-z0-9-]+")
+RESERVED_NAMESPACE = re.compile(r"default|kube-.*|ci-.*")
 RESOURCE_PATHS = {
     "Namespace": ("/api/v1", "namespaces"),
     "ServiceAccount": ("/api/v1", "serviceaccounts"),
@@ -138,13 +144,26 @@ class Broker:
         self.lock = threading.Lock()
         self.log_opener = build_opener(ProxyHandler({}), NoRedirect())
 
+    @staticmethod
+    def accepted_source(namespace):
+        metadata = namespace["metadata"]
+        name = metadata.get("name", "")
+        return bool(
+            RUNNER_NAMESPACE.fullmatch(name)
+            or (metadata.get("labels", {}).get(CLIENT) == "true"
+                and not RESERVED_NAMESPACE.fullmatch(name))
+        )
+
     def source_pod(self, namespace, name, uid):
-        pod = self.api.get("Pod", namespace, name)
         source = self.api.get("Namespace", name=namespace)
+        if not self.accepted_source(source):
+            raise Denied("runner credential required")
+        if source["metadata"].get("labels", {}).get(ACCEPTING) != "true":
+            raise Denied("runner is not accepting workloads")
+        pod = self.api.get("Pod", namespace, name)
         if (pod["metadata"]["uid"] != uid or pod["metadata"].get("deletionTimestamp")
                 or pod.get("status", {}).get("phase") in ("Succeeded", "Failed")
-                or pod["spec"].get("serviceAccountName") != "kubevirt-actions-runner"
-                or source["metadata"].get("labels", {}).get(ACCEPTING) != "true"):
+                or pod["spec"].get("serviceAccountName") != "kubevirt-actions-runner"):
             raise Denied("runner is not accepting workloads")
         return pod
 
@@ -156,8 +175,12 @@ class Broker:
             "kind": "TokenReview", "spec": {"token": token},
         }).get("status", {})
         user = review.get("user", {})
-        match = RUNNER.fullmatch(user.get("username", ""))
+        match = SERVICE_ACCOUNT.fullmatch(user.get("username", ""))
         if not review.get("authenticated") or not match:
+            raise Denied("runner credential required")
+        namespace = match[1]
+        if (not RUNNER_NAMESPACE.fullmatch(namespace)
+                and RESERVED_NAMESPACE.fullmatch(namespace)):
             raise Denied("runner credential required")
         extra = user.get("extra", {})
         uids = extra.get("authentication.kubernetes.io/pod-uid", [])
@@ -165,7 +188,7 @@ class Broker:
         if (len(uids) != 1 or len(names) != 1 or not UID.fullmatch(uids[0])
                 or len(names[0]) > 253 or not NAME.fullmatch(names[0])):
             raise Denied("pod-bound credential required")
-        namespace, uid, name = match[1], uids[0], names[0]
+        uid, name = uids[0], names[0]
         pod = self.source_pod(namespace, name, uid)
         settings = json.loads(
             self.api.get("ConfigMap", namespace, "ci-workload-settings")["data"]["settings.json"],
@@ -318,23 +341,26 @@ class Broker:
             pod_name = metadata.get("annotations", {}).get(SOURCE_POD, "")
             if (not UID.fullmatch(uid)
                     or metadata["name"] not in ("ci-vm-" + uid, "ci-build-" + uid)
-                    or not re.fullmatch(r"(?:gh|gl)-runner-[a-z0-9-]+", source)
+                    or len(source) > 63 or not DNS_LABEL.fullmatch(source)
                     or not NAME.fullmatch(pod_name)):
                 continue
             with self.lock:
                 try:
-                    pod = self.api.get("Pod", source, pod_name)
                     registration = self.api.get("Namespace", name=source)
-                    settings = json.loads(
-                        self.api.get("ConfigMap", source, "ci-workload-settings")["data"]["settings.json"],
-                    )
-                    alive = (
-                        pod["metadata"]["uid"] == uid
-                        and not pod["metadata"].get("deletionTimestamp")
-                        and pod.get("status", {}).get("phase") not in ("Succeeded", "Failed")
-                        and registration["metadata"].get("labels", {}).get(ACCEPTING) == "true"
-                        and self.now() < timestamp(pod["metadata"]["creationTimestamp"]) + int(settings["max_session_seconds"])
-                    )
+                    if (not self.accepted_source(registration)
+                            or registration["metadata"].get("labels", {}).get(ACCEPTING) != "true"):
+                        alive = False
+                    else:
+                        pod = self.api.get("Pod", source, pod_name)
+                        settings = json.loads(
+                            self.api.get("ConfigMap", source, "ci-workload-settings")["data"]["settings.json"],
+                        )
+                        alive = (
+                            pod["metadata"]["uid"] == uid
+                            and not pod["metadata"].get("deletionTimestamp")
+                            and pod.get("status", {}).get("phase") not in ("Succeeded", "Failed")
+                            and self.now() < timestamp(pod["metadata"]["creationTimestamp"]) + int(settings["max_session_seconds"])
+                        )
                 except APIError as error:
                     if error.status != 404:
                         if error.status != 403:

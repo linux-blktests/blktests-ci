@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import ssl
 import subprocess
@@ -1014,6 +1015,19 @@ class DeploymentTests(unittest.TestCase):
             if task.get("ansible.builtin.include_role", {}).get("tasks_from") == "client"
         )
         self.assertLess(mitmproxy, registration)
+
+    def test_workload_client_registration_ships_no_action_code(self):
+        task_file = ROOT / "playbooks/roles/k8s-install-ci-workload-broker/tasks/workload-client.yaml"
+        file_lookups = re.findall(r"lookup\('file',[^)]*\)", task_file.read_text())
+        for forbidden in (
+            ".github/actions/",
+            "kernel-builder-k8s-job/templates/",
+            "vm.yaml.j2",
+            "vm-init.sh.j2",
+            "vm-init-freebsd.sh.j2",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertEqual([lookup for lookup in file_lookups if forbidden in lookup], [])
 
     def test_arc_runner_group_renders_without_changing_labels(self):
         values = self.rendered(

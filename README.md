@@ -1072,6 +1072,14 @@ both containers. Mount `ci-workload-broker-ca` at `/etc/ci-broker` in both
 containers, and set `KUBECONFIG=/ci/credentials/config` in the client
 container.
 
+Client pods run kubevirt-action from a blktests-ci checkout, as CI jobs do, so
+they pick up a blktests-ci update without a redeploy. Check out the wanted
+revision in the pod, for example from an init container, and run steps from a
+writable working directory, as in
+[Drive a test VM step by step](#drive-a-test-vm-step-by-step). The action
+finds its VM templates in the checkout. A pod that mounts the action directory
+elsewhere sets `TEMPLATES_DIR`.
+
 The host-device answer sets a per-session drive quota in the ResourceQuota
 of that session's VM namespace. All VMs in one session share the quota.
 Unlisted permitted devices get a quota of zero, so the client cannot request

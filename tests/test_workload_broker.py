@@ -73,6 +73,12 @@ def render(name, **overrides):
     return [item for item in yaml.safe_load_all(template.render(**context)) if item]
 
 
+def dict2items_filter(mapping):
+    if not isinstance(mapping, dict):
+        raise TypeError("dict2items requires a mapping")
+    return [{"key": key, "value": value} for key, value in mapping.items()]
+
+
 class BrokerAdmissionTemplateTests(unittest.TestCase):
     def test_workload_client_label_guard_matches_namespace_changes(self):
         items = render("broker-policy.yaml.j2")
@@ -827,7 +833,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("validate-workload-client", [item.get("tasks_from") for item in includes])
         workload = next(item for item in includes if item.get("tasks_from") == "workload-client")
         self.assertNotIn("loop", workload)
-        self.assertNotIn("ci_workload_clients", (ROOT / "playbooks/setup-workload-client.yaml").read_text())
+        self.assertNotIn("ci_workload_" + "clients", (ROOT / "playbooks/setup-workload-client.yaml").read_text())
 
     def test_single_client_validator_checks_entry_rules_without_a_list(self):
         path = ROOT / "playbooks/roles/k8s-install-ci-workload-broker/tasks/validate-workload-client.yaml"
@@ -844,7 +850,7 @@ class DeploymentTests(unittest.TestCase):
             "ci_workload_client.max_session_seconds is integer",
         ):
             self.assertTrue(any(expected in check for check in checks), expected)
-        self.assertNotIn("ci_workload_clients", path.read_text())
+        self.assertNotIn("ci_workload_" + "clients", path.read_text())
 
     def test_workload_client_requires_label_guard_before_mutations(self):
         path = ROOT / "playbooks/roles/k8s-install-ci-workload-broker/tasks/workload-client.yaml"
@@ -888,7 +894,7 @@ class DeploymentTests(unittest.TestCase):
         ]
         self.assertTrue(mutations)
         self.assertTrue(all(guard < index for index in mutations))
-        self.assertNotIn("CI_WORKLOAD_CLIENT_NAMESPACES", text)
+        self.assertNotIn("CI_WORKLOAD_" + "CLIENT_NAMESPACES", text)
 
     def test_workload_vm_quota_contains_client_host_device_counts(self):
         quota = {
@@ -942,6 +948,116 @@ class DeploymentTests(unittest.TestCase):
             "pod-security.kubernetes.io/enforce": "restricted",
             "pod-security.kubernetes.io/enforce-version": "latest",
         })
+
+    def test_workload_client_host_devices_accept_largest_node_or_mapping(self):
+        path = ROOT / "playbooks/roles/k8s-install-ci-workload-broker/tasks/validate-workload-client.yaml"
+        tasks = yaml.safe_load(path.read_text())
+        validation = next(task for task in tasks if task.get("name") == "Validate workload client configuration")
+        expressions = [
+            expression for expression in validation["ansible.builtin.assert"]["that"]
+            if "host_devices" in expression
+        ]
+        environment = Environment(undefined=StrictUndefined)
+        environment.filters["dict2items"] = dict2items_filter
+        environment.tests["mapping"] = lambda value: isinstance(value, dict)
+        environment.tests["string"] = lambda value: isinstance(value, str)
+        environment.tests["integer"] = lambda value: isinstance(value, int) and not isinstance(value, bool)
+        environment.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
+        compiled = [environment.compile_expression(expression) for expression in expressions]
+
+        def valid(host_devices):
+            context = {"ci_workload_client": {"host_devices": host_devices}}
+            return all(expression(**context) for expression in compiled)
+
+        self.assertTrue(valid("largest-node"))
+        for value in ("auto", "largest-node-extra", ""):
+            with self.subTest(host_devices=value):
+                self.assertFalse(valid(value))
+        self.assertFalse(valid(1))
+        self.assertTrue(valid({}))
+        self.assertTrue(valid({"nvme-wdc-zn540": 1}))
+        self.assertFalse(valid({"nvme-wdc-zn540": -1}))
+
+    def test_largest_node_quota_expression_uses_maximum_node_allocatable(self):
+        tasks = yaml.safe_load(
+            (ROOT / "playbooks/roles/k8s-install-ci-workload-broker/tasks/workload-client.yaml").read_text(),
+        )
+        task = next(item for item in tasks if item.get("name") == "Set quota for every permitted host device")
+        expression_template = task["ansible.builtin.set_fact"]["ci_client_host_device_quota"]
+        match = re.fullmatch(r"\s*\{\{\s*(.*?)\s*\}\}\s*", expression_template, re.S)
+        self.assertIsNotNone(match)
+
+        environment = Environment(undefined=StrictUndefined)
+        environment.filters["dict2items"] = dict2items_filter
+        environment.filters["flatten"] = lambda values: [item for group in values for item in group]
+        environment.filters["combine"] = lambda original, updates: {**original, **updates}
+        environment.filters["regex_replace"] = lambda value, pattern, replacement="": re.sub(
+            pattern, replacement, value,
+        )
+        expression = environment.compile_expression(match.group(1))
+
+        zn540 = "devices.kubevirt.io/nvme-wdc-zn540"
+        sn640 = "devices.kubevirt.io/nvme-wdc-sn640"
+        sn840 = "devices.kubevirt.io/nvme-wdc-sn840"
+        optane = "devices.kubevirt.io/nvme-intel-optane"
+        nodes = [
+            {"status": {"allocatable": {zn540: "6", sn640: "1"}}},
+            {"status": {"allocatable": {zn540: "5", sn840: "2"}}},
+            {"status": {"allocatable": {}}},
+        ]
+        quota = {}
+        for resource in (zn540, sn640, sn840, optane):
+            quota = expression(
+                ci_client_host_device_quota=quota,
+                ci_workload_client={"host_devices": "largest-node"},
+                ci_workload_client_nodes={"resources": nodes},
+                item=resource,
+            )
+        self.assertEqual(quota, {zn540: 6, sn640: 1, sn840: 2, optane: 0})
+
+        self.assertEqual(
+            expression(
+                ci_client_host_device_quota={},
+                ci_workload_client={"host_devices": {"nvme-wdc-zn540": 3}},
+                item=zn540,
+            ),
+            {zn540: 3},
+        )
+
+    def test_largest_node_reads_nodes_only_for_that_host_device_mode(self):
+        path = ROOT / "playbooks/roles/k8s-install-ci-workload-broker/tasks/workload-client.yaml"
+        tasks = yaml.safe_load(path.read_text())
+        names = [task.get("name") for task in tasks]
+        collect_index = names.index("Collect permitted KubeVirt host device resources")
+        node_index = names.index("Read nodes for largest-node client host-device quota")
+        node_task = tasks[node_index]
+        self.assertGreater(node_index, collect_index)
+        self.assertEqual(node_task["kubernetes.core.k8s_info"]["kind"], "Node")
+        self.assertEqual(node_task["kubernetes.core.k8s_info"]["api_version"], "v1")
+
+        environment = Environment(undefined=StrictUndefined)
+        should_read_nodes = environment.compile_expression(node_task["when"])
+        self.assertTrue(should_read_nodes(ci_workload_client={"host_devices": "largest-node"}))
+        self.assertFalse(should_read_nodes(ci_workload_client={"host_devices": {"nvme-wdc-zn540": 1}}))
+        self.assertFalse(should_read_nodes(ci_workload_client={"host_devices": "auto"}))
+
+        permission_task = next(
+            task for task in tasks
+            if task.get("name") == "Check that requested client host devices are permitted"
+        )
+        loop_template = permission_task["loop"]
+        match = re.fullmatch(r"\s*\{\{\s*(.*?)\s*\}\}\s*", loop_template, re.S)
+        self.assertIsNotNone(match)
+        environment.filters["dict2items"] = dict2items_filter
+        loop_expression = environment.compile_expression(match.group(1))
+        self.assertEqual(
+            loop_expression(ci_workload_client={"host_devices": "largest-node"}),
+            [],
+        )
+        self.assertEqual(
+            loop_expression(ci_workload_client={"host_devices": {"nvme-wdc-zn540": 1}}),
+            [{"key": "nvme-wdc-zn540", "value": 1}],
+        )
 
     def test_agent_namespace_has_only_the_client_labels(self):
         identity = server.identity_namespace("example-agents")

@@ -34,6 +34,27 @@
       - ci_workload_client_label_binding.resources | length == 1
     fail_msg: "The workload service on this cluster predates labeled workload clients. Run playbooks/update-ci-isolation.yaml from this checkout first."
 
+- name: "Read the kernel builder CronJob"
+  kubernetes.core.k8s_info:
+    api_version: batch/v1
+    kind: CronJob
+    name: kernel-builder
+    namespace: gh-runner-kernel-builder
+  register: ci_workload_kernel_builder_cronjob
+
+- name: "Require the kernel builder CronJob image"
+  ansible.builtin.assert:
+    that:
+      - >-
+        ci_workload_kernel_builder_cronjob.resources | length == 1 and
+        ci_workload_kernel_builder_cronjob.resources[0].spec.jobTemplate.spec.template.spec.containers | length > 0 and
+        (ci_workload_kernel_builder_cronjob.resources[0].spec.jobTemplate.spec.template.spec.containers[0].image | default('') | regex_search('@sha256:[0-9a-f]{64}$')) is not none
+    fail_msg: "The kernel builder CronJob, from the kernel-builder role, is required and must use a digest-pinned image."
+
+- name: "Set the kernel builder image"
+  ansible.builtin.set_fact:
+    ci_kernel_builder_image: "{{ ci_workload_kernel_builder_cronjob.resources[0].spec.jobTemplate.spec.template.spec.containers[0].image }}"
+
 - name: "Read the client's shared VM configuration"
   kubernetes.core.k8s_info:
     kind: ConfigMap
@@ -127,6 +148,18 @@
     ci_vm_config_namespace: "{{ ci_workload_client.vm_config_from }}"
     ci_client_max_session_seconds: "{{ ci_workload_client.max_session_seconds | default(ci_workload_max_session_seconds) }}"
 
+- name: "Install the kernel builder image for the workload client"
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: vm-verbs-build
+        namespace: "{{ ci_workload_client.namespace }}"
+      data:
+        kernel-builder-image: "{{ ci_kernel_builder_image }}"
+
 - name: "Print the client pod bootstrap settings"
   ansible.builtin.debug:
     msg:
@@ -141,4 +174,5 @@
       identity_namespace: "{{ ci_workload_settings.identity_namespace }}"
       max_session_seconds: "{{ ci_workload_settings.max_session_seconds }}"
       host_device_quota: "{{ ci_client_host_device_quota }}"
+      kernel_builder_image_env: "KERNEL_BUILDER_IMAGE from vm-verbs-build key kernel-builder-image"
       run_step: "bash <blktests-ci checkout>/.github/actions/kubevirt-action/entrypoint.sh <step> from a writable working directory"

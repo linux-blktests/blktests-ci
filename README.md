@@ -1055,6 +1055,10 @@ runner pods. To register one:
           "workload_client_max_session_seconds":3600}'
    ```
 
+Registration also creates the `vm-verbs-build` ConfigMap. Its
+`kernel-builder-image` key contains the digest-pinned image from the
+kernel-builder CronJob. Rerun setup after a builder redeploy to refresh it.
+
 Registration labels the namespace
 `ci.blktests.io/workload-client: "true"`, which the broker trusts for client
 access. The `ci-workload-client-label` ValidatingAdmissionPolicy allows only
@@ -1064,21 +1068,22 @@ revokes the client's sessions.
 
 The playbook prints the required service account, broker init image and command,
 broker CA ConfigMap and mount path, credentials `emptyDir`, KUBECONFIG path,
-identity namespace, session duration and host-device quota. The client pod
-uses `serviceAccountName: kubevirt-actions-runner` with an automounted token.
+identity namespace, session duration, host-device quota and build settings. The client pod uses `serviceAccountName: kubevirt-actions-runner` with an automounted token.
 Its init container uses the printed broker image and runs
 `python3 /app/client.py init`. Mount one `emptyDir` at `/ci/credentials` in
 both containers. Mount `ci-workload-broker-ca` at `/etc/ci-broker` in both
 containers, and set `KUBECONFIG=/ci/credentials/config` in the client
-container.
+container. Set `KERNEL_BUILDER_IMAGE` from key `kernel-builder-image` of
+`vm-verbs-build`.
 
-Client pods run kubevirt-action from a blktests-ci checkout, as CI jobs do, so
-they pick up a blktests-ci update without a redeploy. Check out the wanted
-revision in the pod, for example from an init container, and run steps from a
-writable working directory, as in
-[Drive a test VM step by step](#drive-a-test-vm-step-by-step). The action
-finds its VM templates in the checkout. A pod that mounts the action directory
-elsewhere sets `TEMPLATES_DIR`.
+Client pods run kubevirt-action and kernel-build-action from a blktests-ci
+checkout, as CI jobs do, so they pick up a blktests-ci update without a
+redeploy. Check out the wanted revision in the pod, for example from an init
+container, and run steps from a writable working directory, as in
+[Drive a test VM step by step](#drive-a-test-vm-step-by-step). Both actions
+find their templates in the checkout. A pod that mounts the action directories
+elsewhere sets `TEMPLATES_DIR`, `KUBEVIRT_ACTION_DIR` and
+`KERNEL_BUILD_TEMPLATES_DIR`.
 
 The host-device answer sets a per-session drive quota in the ResourceQuota
 of that session's VM namespace. All VMs in one session share the quota.
@@ -1489,6 +1494,30 @@ export CI_VM_NAME=vm-agent-1
 "$ENTRYPOINT" save_vm_console ./console.log
 "$ENTRYPOINT" cleanup_vm
 ```
+
+To build and boot a CI kernel from a public tree and ref, use a new
+`GITHUB_OUTPUT` file for each build:
+
+```sh
+ENTRYPOINT=/path/to/kubevirt-action/entrypoint.sh
+BUILD_ENTRYPOINT=/path/to/kernel-build-action/entrypoint.sh
+GITHUB_OUTPUT="$PWD/build-1.out"
+INPUT_KERNEL_TREE=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+INPUT_KERNEL_REF=refs/heads/master
+export GITHUB_OUTPUT INPUT_KERNEL_TREE INPUT_KERNEL_REF
+: > "$GITHUB_OUTPUT"
+"$ENTRYPOINT" install_build_requirements
+"$BUILD_ENTRYPOINT" build
+. "$GITHUB_OUTPUT"
+# If a VM holds an assigned drive, free it before creating the new VM.
+"$ENTRYPOINT" cleanup_vm
+INPUT_KERNEL_VERSION=$kernel_version INPUT_KERNEL_IMAGE_DIGEST=$kernel_image_digest "$ENTRYPOINT" create_vm
+INPUT_JOB_NAME=$job_name "$BUILD_ENTRYPOINT" cleanup
+```
+
+The build Job must reach the selected tree over the network. Only one build
+can run at a time per session. Its deadline is controlled by
+`KERNEL_BUILD_TIMEOUT_SECONDS`, which the admission policy caps.
 
 Relative VM paths for `copy_to_vm` and `copy_from_vm` start in the VM user's
 home directory. `run_ssh_cmds` remains available for CI and is equivalent to
